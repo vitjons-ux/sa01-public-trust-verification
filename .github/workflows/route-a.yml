@@ -63,19 +63,20 @@ jobs:
           }
           $tagVersion = $env:ImageVersion -replace '\.1$',''
           $imageTag = "$env:ImageOS/$tagVersion"
-          $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2025-Readme.md'
-          $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2025-Readme.md"
-          Write-Host "OFFICIAL_RUNNER_IMAGE_README_URI=$readmeUri"
-          Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
-          $readme = Get-Content -LiteralPath $readmePath -Raw
-          $readmeVersionLine = ($readme -split "\r?\n" | Where-Object { $_ -match '^\s*-\s*Image Version:' } | Select-Object -First 1)
-          $readmeVersion = ($readmeVersionLine -replace '^\s*-\s*Image Version:\s*','').Trim()
-          Write-Host "OFFICIAL_RUNNER_README_VERSION=$readmeVersion"
-          if ($readmeVersion -cne $env:ImageVersion) {
-              throw 'OFFICIAL_RUNNER_IMAGE_README_MISMATCH'
+          $releaseUri = "https://api.github.com/repos/actions/runner-images/releases/tags/$([Uri]::EscapeDataString($imageTag))"
+          $release = Invoke-RestMethod -Uri $releaseUri -Headers @{ Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $releasePath = Join-Path $env:RUNNER_TEMP 'runner-image-release.json'
+          $release | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $releasePath -Encoding utf8
+          $releaseBody = [string]$release.body
+          if ($release.tag_name -cne $imageTag -or $release.draft -or
+              $releaseBody -notmatch [regex]::Escape($env:ImageVersion) -or
+              $releaseBody -notmatch [regex]::Escape("26100 Build $($OS.UBR)")) {
+              throw 'OFFICIAL_RUNNER_IMAGE_RELEASE_MISMATCH'
           }
-          Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$imageTag"
-          Write-Host "OFFICIAL_RUNNER_IMAGE_README_SHA256=$((Get-FileHash -LiteralPath $readmePath -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$($release.tag_name)"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_RELEASE_URL=$($release.html_url)"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_PRERELEASE=$($release.prerelease)"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_RELEASE_JSON_SHA256=$((Get-FileHash -LiteralPath $releasePath -Algorithm SHA256).Hash.ToLowerInvariant())"
           Write-Host 'WINDOWS_ADVISORY_BASELINE=2026-12-10 OOB KB5143580; BUILD_GATE_ONLY'
 
           $SDK = Join-Path ${env:ProgramFiles(x86)} `

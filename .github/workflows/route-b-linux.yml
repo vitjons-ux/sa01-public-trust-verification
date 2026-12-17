@@ -552,10 +552,11 @@ jobs:
           python3 - "$WORK/debian-tracker.html" <<'PY'
           from html.parser import HTMLParser
           import sys
-          class Rows(HTMLParser):
-              def __init__(self): super().__init__(); self.rows=[]; self.row=None; self.cell=None
+          class Tables(HTMLParser):
+              def __init__(self): super().__init__(); self.tables=[]; self.table=None; self.row=None; self.cell=None
               def handle_starttag(self,tag,attrs):
-                  if tag=="tr": self.row=[]
+                  if tag=="table": self.table=[]
+                  elif tag=="tr" and self.table is not None: self.row=[]
                   elif tag in ("td","th") and self.row is not None: self.cell=[]
               def handle_data(self,data):
                   if self.cell is not None: self.cell.append(data.strip())
@@ -563,12 +564,16 @@ jobs:
                   if tag in ("td","th") and self.cell is not None:
                       self.row.append(" ".join(x for x in self.cell if x)); self.cell=None
                   elif tag=="tr" and self.row is not None:
-                      self.rows.append(self.row); self.row=None
-          p=Rows(); p.feed(open(sys.argv[1],encoding="utf-8").read())
-          header=next((r for r in p.rows if "forky" in [x.lower() for x in r]),None)
+                      self.table.append(self.row); self.row=None
+                  elif tag=="table" and self.table is not None:
+                      self.tables.append(self.table); self.table=None
+          p=Tables(); p.feed(open(sys.argv[1],encoding="utf-8").read())
+          target=next((t for t in p.tables if any(r and r[0].lower()=="bug" and "forky" in [x.lower() for x in r] for r in t)),None)
+          if not target: raise SystemExit("Debian tracker open-issues table has no Forky column")
+          header=next(r for r in target if r and r[0].lower()=="bug" and "forky" in [x.lower() for x in r])
           if not header: raise SystemExit("Debian tracker table has no Forky column")
           idx=[x.lower() for x in header].index("forky"); issues=[]
-          for row in p.rows:
+          for row in target:
               if row and row[0].startswith("CVE-"):
                   status=row[idx] if len(row)>idx else "MISSING"
                   issues.append((row[0],status))
