@@ -12,6 +12,11 @@ on:
           - linux
           - debian
         default: all
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/route-b-linux.yml
+      - scripts/route_b_controls.py
 
 permissions:
   contents: read
@@ -382,7 +387,7 @@ jobs:
           exit "$final_rc"
 
   debian-cosign-evidence:
-    if: github.event.inputs.workstream != 'linux'
+    if: github.event_name != 'push' && github.event.inputs.workstream != 'linux'
     name: Debian Cosign package evidence only
     runs-on: ubuntu-24.04
     timeout-minutes: 35

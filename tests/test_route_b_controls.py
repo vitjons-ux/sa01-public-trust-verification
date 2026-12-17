@@ -91,6 +91,12 @@ class RouteBControls(unittest.TestCase):
         self.assertIn("route_b_controls.py --kms", workflow)
         self.assertIn("route_b_controls.py --final", workflow)
 
+    def test_main_push_runs_linux_only(self):
+        from pathlib import Path
+        workflow = Path(".github/workflows/route-b-linux.yml").read_text(encoding="utf-8")
+        self.assertIn("branches: [main]", workflow)
+        self.assertIn("github.event_name != 'push' && github.event.inputs.workstream != 'linux'", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()
