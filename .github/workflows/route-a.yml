@@ -15,7 +15,13 @@ jobs:
       - name: Inspect Windows and SignTool
         shell: pwsh
         run: |
+          Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -cne 'vitjons-ux/sa01-public-trust-verification' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
+              throw 'UNEXPECTED_WORKFLOW_CONTEXT'
+          }
 
           Write-Host '=== SA01 EXTERNAL ENVIRONMENT ==='
           Write-Host "UTC=$([DateTime]::UtcNow.ToString('o'))"
@@ -26,6 +32,13 @@ jobs:
           Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
           Write-Host "IMAGE_OS=$env:ImageOS"
           Write-Host "IMAGE_VERSION=$env:ImageVersion"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          Write-Host "RUNNER_IDENTITY=$($identity.Name)"
+          Write-Host "RUNNER_ADMINISTRATOR_ROLE=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          whoami /groups
+          Write-Host 'SIGNTOOL_EXECUTION=NOT_RUN'
+          Write-Host 'CANDIDATE_EXECUTION=NOT_RUN'
 
           $OS = Get-ItemProperty `
             'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -35,7 +48,8 @@ jobs:
           Write-Host "WINDOWS_BUILD=$Build"
           Write-Host "WINDOWS_PRODUCT=$($OS.ProductName)"
 
-          $MinimumBuild = [version]'26100.34029'
+          $MinimumBuild = [version]'26100.34034'
+          Write-Host "REQUIRED_WINDOWS_BUILD=$MinimumBuild"
           $ActualBuild = [version]$Build
 
           if ($OS.CurrentBuildNumber -ne '26100' -or
@@ -44,6 +58,18 @@ jobs:
           }
 
           Write-Host 'REQUIRED_BUILD_GATE=PASS'
+          $tagVersion = $env:ImageVersion -replace '\.1$',''
+          $imageTag = "win25/$tagVersion"
+          $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2025-Readme.md'
+          $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2025-Readme.md"
+          Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
+          $readme = Get-Content -LiteralPath $readmePath -Raw
+          if ($readme -notmatch [regex]::Escape("Image Version: $env:ImageVersion")) {
+              throw 'OFFICIAL_RUNNER_IMAGE_README_MISMATCH'
+          }
+          Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$imageTag"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_README_SHA256=$((Get-FileHash -LiteralPath $readmePath -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host 'WINDOWS_ADVISORY_BASELINE=2026-12-10 OOB KB5143580; BUILD_GATE_ONLY'
 
           $SDK = Join-Path ${env:ProgramFiles(x86)} `
             'Windows Kits\10\bin'
@@ -67,12 +93,29 @@ jobs:
           ).Hash.ToLowerInvariant()
 
           Write-Host "SIGNTOOL_VERSION=$($Item.VersionInfo.FileVersion)"
+          Write-Host "SIGNTOOL_PRODUCT_VERSION=$($Item.VersionInfo.ProductVersion)"
           Write-Host "SIGNTOOL_SHA256=$Hash"
           Write-Host "SIGNTOOL_SIGNATURE=$($Signature.Status)"
+          Write-Host "SIGNATURE_TYPE=$($Signature.SignatureType)"
 
           if ($Signature.SignerCertificate) {
             Write-Host "SIGNER=$($Signature.SignerCertificate.Subject)"
+            Write-Host "SIGNER_ISSUER=$($Signature.SignerCertificate.Issuer)"
             Write-Host "SIGNER_THUMBPRINT=$($Signature.SignerCertificate.Thumbprint)"
+            Write-Host "SIGNER_CERT_SHA256=$($Signature.SignerCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
+            foreach ($extension in $Signature.SignerCertificate.Extensions) {
+              if ($extension -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+                foreach ($oid in $extension.EnhancedKeyUsages) { Write-Host "SIGNER_EKU=$($oid.Value)" }
+              }
+            }
+          }
+          if ($null -eq $Signature.TimeStamperCertificate) {
+            Write-Host 'SIGNTOOL_TIMESTAMP_CERTIFICATE=ABSENT_OR_NOT_EXPOSED_BY_PROVIDER'
+          } else {
+            Write-Host "SIGNTOOL_TIMESTAMP_SUBJECT=$($Signature.TimeStamperCertificate.Subject)"
+            Write-Host "SIGNTOOL_TIMESTAMP_ISSUER=$($Signature.TimeStamperCertificate.Issuer)"
+            Write-Host "SIGNTOOL_TIMESTAMP_THUMBPRINT=$($Signature.TimeStamperCertificate.Thumbprint)"
+            Write-Host "SIGNTOOL_TIMESTAMP_CERT_SHA256=$($Signature.TimeStamperCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
           }
 
           if ($Signature.Status -ne 'Valid') {

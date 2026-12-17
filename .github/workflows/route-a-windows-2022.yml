@@ -29,7 +29,13 @@ jobs:
           Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
           Write-Host "IMAGE_OS=$env:ImageOS"
           Write-Host "IMAGE_VERSION=$env:ImageVersion"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          Write-Host "RUNNER_IDENTITY=$($identity.Name)"
+          Write-Host "RUNNER_ADMINISTRATOR_ROLE=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
           Write-Host 'SIGNTOOL_EXECUTION=NOT_RUN'
+          Write-Host 'CANDIDATE_EXECUTION=NOT_RUN'
+          whoami /groups
           Write-Host 'GO_MSI_DOWNLOAD=NOT_RUN'
           Write-Host 'GO_MSI_VERIFICATION=NOT_RUN'
           Write-Host 'VERIFIER_ACCEPTANCE=PENDING_REVIEW'
@@ -38,16 +44,29 @@ jobs:
           $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
           Write-Host "WINDOWS_BUILD=$($os.CurrentBuildNumber).$($os.UBR)"
           Write-Host "WINDOWS_PRODUCT=$($os.ProductName)"
-          # KB5133464 covers CVE-2026-122747 and the earlier CVE-2026-119867.
-          Write-Host 'REQUIRED_WINDOWS_BUILD=20348.6016'
+          # KB5143584 is the current 2026-12 OOB baseline; KB5133464 is superseded.
+          Write-Host 'REQUIRED_WINDOWS_BUILD=20348.6019'
           if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
               [string]::IsNullOrWhiteSpace($env:ImageVersion) -or
               $os.ProductName -notmatch '^Windows Server 2022\b' -or
               $os.CurrentBuildNumber -cne '20348' -or
-              $os.UBR -isnot [int] -or $os.UBR -lt 6016) {
+              $os.UBR -isnot [int] -or $os.UBR -lt 6019) {
             throw 'WINDOWS_BUILD_GATE_REJECTED'
           }
           Write-Host 'REQUIRED_BUILD_GATE=PASS'
+
+          $tagVersion = $env:ImageVersion -replace '\.1$',''
+          $imageTag = "win22/$tagVersion"
+          $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2022-Readme.md'
+          $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2022-Readme.md"
+          Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
+          $readme = Get-Content -LiteralPath $readmePath -Raw
+          if ($readme -notmatch [regex]::Escape("Image Version: $env:ImageVersion")) {
+            throw 'OFFICIAL_RUNNER_IMAGE_README_MISMATCH'
+          }
+          Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$imageTag"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_README_SHA256=$((Get-FileHash -LiteralPath $readmePath -Algorithm SHA256).Hash.ToLowerInvariant())"
+          Write-Host 'WINDOWS_ADVISORY_BASELINE=2026-12-10 OOB KB5143584; BUILD_GATE_ONLY'
 
           # Inspect only the preinstalled GitHub CLI. Never invoke it.
           Write-Host 'GH_EXECUTION=NOT_RUN'
@@ -129,6 +148,17 @@ jobs:
             Write-Host "SIGNTOOL_SHA256=$hash"
             Write-Host "SIGNTOOL_SIGNATURE=$($signature.Status)"
             Write-Host "SIGNATURE_TYPE=$($signature.SignatureType)"
+            $timestampCertificate = $signature.TimeStamperCertificate
+            if ($null -eq $timestampCertificate) {
+              Write-Host 'SIGNTOOL_TIMESTAMP_CERTIFICATE=ABSENT_OR_NOT_EXPOSED_BY_PROVIDER'
+            } else {
+              Write-Host "SIGNTOOL_TIMESTAMP_SUBJECT=$($timestampCertificate.Subject)"
+              Write-Host "SIGNTOOL_TIMESTAMP_ISSUER=$($timestampCertificate.Issuer)"
+              Write-Host "SIGNTOOL_TIMESTAMP_THUMBPRINT=$($timestampCertificate.Thumbprint)"
+              Write-Host "SIGNTOOL_TIMESTAMP_CERT_SHA256=$($timestampCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
+              Write-Host "SIGNTOOL_TIMESTAMP_FROM_UTC=$($timestampCertificate.NotBefore.ToUniversalTime().ToString('o'))"
+              Write-Host "SIGNTOOL_TIMESTAMP_UNTIL_UTC=$($timestampCertificate.NotAfter.ToUniversalTime().ToString('o'))"
+            }
             $leaf = $signature.SignerCertificate
             if ($null -ne $leaf) {
               Write-Host "SIGNER=$($leaf.Subject)"

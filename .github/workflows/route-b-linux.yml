@@ -2,6 +2,16 @@ name: Public GitHub CLI and Cosign Trust Verification
 
 on:
   workflow_dispatch:
+    inputs:
+      workstream:
+        description: Run only the selected public evidence workstream
+        required: true
+        type: choice
+        options:
+          - all
+          - linux
+          - debian
+        default: all
 
 permissions:
   contents: read
@@ -13,6 +23,7 @@ concurrency:
 
 jobs:
   trust-check:
+    if: github.event.inputs.workstream != 'debian'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -334,3 +345,224 @@ jobs:
           echo "FINAL_ACCEPTANCE=BLOCKED"
           echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
           exit 1
+
+  debian-cosign-evidence:
+    if: github.event.inputs.workstream != 'linux'
+    name: Debian Cosign package evidence only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Authenticate Debian archive and inspect Cosign package without execution
+        shell: bash
+        env:
+          COSIGN_DEBIAN_VERSION: "3.1.1-3"
+          EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR: "04B54C3CDCA79751B16BC6B5225629DF75B188BD"
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/debian-cosign"
+          mkdir -p "$WORK/ubuntu-download" "$WORK/keyring" "$WORK/debian-lists/partial" "$WORK/debian-cache/archives/partial" "$WORK/debian-sources" "$WORK/empty-status"
+          printf 'RUN_ID=%s RUN_ATTEMPT=%s REPOSITORY=%s SHA=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          printf 'RUNNER_OS=%s RUNNER_ARCH=%s ImageOS=%s ImageVersion=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$(printenv ImageOS || true)" "$(printenv ImageVersion || true)"
+          id
+          uname -a
+          cat /etc/os-release
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$(id -u)" -ne 0
+          echo 'COSIGN_EXECUTION=NOT_RUN'
+          echo 'PACKAGE_INSTALLATION=NOT_RUN'
+          echo 'GO_MSI_DEPENDENCY=NOT_USED_IN_THIS_PACKAGE_CHAIN'
+
+          # Authenticate the Debian archive keyring package through the runner's Ubuntu APT trust root.
+          sudo apt-get -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false update | tee "$WORK/ubuntu-apt-update.txt"
+          apt-cache policy debian-archive-keyring | tee "$WORK/ubuntu-keyring-policy.txt"
+          KEY_VERSION="$(apt-cache policy debian-archive-keyring | awk '/Candidate:/ {print $2}')"
+          test -n "$KEY_VERSION" && test "$KEY_VERSION" != '(none)'
+          (
+            cd "$WORK/ubuntu-download"
+            apt-get -o APT::Get::AllowUnauthenticated=false download "debian-archive-keyring=$KEY_VERSION"
+          ) | tee "$WORK/keyring-download.txt"
+          KEY_DEB="$(find "$WORK/ubuntu-download" -maxdepth 1 -type f -name 'debian-archive-keyring_*.deb' -print -quit)"
+          test -n "$KEY_DEB"
+          dpkg-deb -f "$KEY_DEB" Package Version Architecture | tee "$WORK/keyring-package-fields.txt"
+          test "$(dpkg-deb -f "$KEY_DEB" Package)" = debian-archive-keyring
+          test "$(dpkg-deb -f "$KEY_DEB" Version)" = "$KEY_VERSION"
+          apt-cache show debian-archive-keyring > "$WORK/keyring-apt-records.txt"
+          python3 - "$WORK/keyring-apt-records.txt" "$KEY_VERSION" "$KEY_DEB" <<'PY'
+          import hashlib,sys
+          text,version,path=sys.argv[1:]
+          records=[]
+          for block in open(text,encoding="utf-8").read().split("\n\n"):
+              d={}
+              for line in block.splitlines():
+                  if line and not line[0].isspace() and ": " in line:
+                      k,v=line.split(": ",1); d[k]=v
+              if d.get("Package")=="debian-archive-keyring" and d.get("Version")==version: records.append(d)
+          assert len(records)==1,"Ubuntu APT package record is not unique"
+          d=records[0]; raw=open(path,"rb").read(); actual=hashlib.sha256(raw).hexdigest()
+          assert actual==d.get("SHA256"),"download differs from authenticated Ubuntu APT index SHA256"
+          assert len(raw)==int(d["Size"]),"download size differs from authenticated Ubuntu APT index"
+          print("UBUNTU_AUTHENTICATED_KEYRING_PACKAGE=PASS_WITH_LIMITATIONS", "VERSION="+version, "SHA256="+actual, "SIZE="+str(len(raw)))
+          PY
+          dpkg-deb -x "$KEY_DEB" "$WORK/keyring"
+          KEYRING="$WORK/keyring/usr/share/keyrings/debian-archive-keyring.gpg"
+          test -f "$KEYRING"
+          KEYRING_SHA="$(sha256sum "$KEYRING" | awk '{print $1}')"
+          echo "DEBIAN_ARCHIVE_KEYRING_SHA256=$KEYRING_SHA"
+          gpg --batch --show-keys --with-colons "$KEYRING" | awk -F: '$1=="fpr" {print toupper($10)}' | sort -u | tee "$WORK/debian-key-fingerprints.txt"
+          grep -Fxq "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR" "$WORK/debian-key-fingerprints.txt"
+          echo 'DEBIAN_ARCHIVE_KEY_AUTHORITY=ANCHORED_BY_UBUNTU_AUTHENTICATED_PACKAGE_AND_OFFICIAL_DEBIAN_FINGERPRINT'
+
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/forky-InRelease" https://deb.debian.org/debian/dists/forky/InRelease
+          gpgv --status-fd=1 --keyring "$KEYRING" "$WORK/forky-InRelease" 2>&1 | tee "$WORK/forky-gpgv.txt"
+          SIGNER_PRIMARY_FPR="$(awk '$2=="VALIDSIG" {if (NF>=12) print toupper($12); else print toupper($3)}' "$WORK/forky-gpgv.txt" | sort -u)"
+          test "$SIGNER_PRIMARY_FPR" = "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR"
+          echo "DEBIAN_ARCHIVE_SIGNER_PRIMARY_FPR=$SIGNER_PRIMARY_FPR"
+          sed '/^-----BEGIN PGP SIGNATURE-----/,$d' "$WORK/forky-InRelease" > "$WORK/forky-InRelease.clear"
+          python3 - "$WORK/forky-InRelease.clear" "$WORK/debian-apt-record.json" <<'PY'
+          from datetime import datetime,timedelta,timezone
+          from email.utils import parsedate_to_datetime
+          import hashlib,json,re,sys
+          text,out=sys.argv[1:]
+          raw=open(text,"rb").read(); content=raw.decode("utf-8")
+          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Origin|Label|Suite|Codename|Date|Valid-Until|Components|Architectures):\s*(.+)$",content,re.M)}
+          assert fields.get("Origin")=="Debian" and fields.get("Codename")=="forky","unexpected signed Debian repository identity"
+          assert fields.get("Suite") in ("testing","forky"),"unexpected Debian suite"
+          assert "main" in fields.get("Components","").split() and "amd64" in fields.get("Architectures","").split(),"required component or architecture absent"
+          now=datetime.now(timezone.utc); date=parsedate_to_datetime(fields["Date"])
+          assert date<=now+timedelta(minutes=5),"InRelease is future dated"
+          until=fields.get("Valid-Until")
+          if until: assert now<=parsedate_to_datetime(until),"InRelease is expired"
+          else: assert now-date<=timedelta(hours=24),"InRelease without Valid-Until exceeds freshness window"
+          m=re.search(r"^SHA256:\s*\n((?:[ \t]+[0-9a-fA-F]{64}[ \t]+[0-9]+[ \t]+[^\n]+\n?)+)",content,re.M)
+          assert m,"signed InRelease has no SHA256 table"
+          rows=[line.split() for line in m.group(1).splitlines() if line.strip()]
+          row=next((r for r in rows if r[-1]=="main/binary-amd64/Packages.xz"),None)
+          assert row,"signed InRelease does not list amd64 Packages.xz"
+          result={"fields":fields,"packages_path":row[-1],"packages_sha256":row[0].lower(),"packages_size":int(row[1]),"inrelease_sha256":hashlib.sha256(raw).hexdigest()}
+          json.dump(result,open(out,"w"),sort_keys=True)
+          print("DEBIAN_INRELEASE=AUTHENTICATED", "CODE-NAME="+fields["Codename"], "DATE="+fields["Date"], "VALID_UNTIL="+(until or "ABSENT"))
+          print("DEBIAN_INRELEASE_SHA256="+result["inrelease_sha256"], "PACKAGES_XZ_SHA256="+row[0].lower(), "PACKAGES_XZ_SIZE="+row[1])
+          PY
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/Packages.xz" https://deb.debian.org/debian/dists/forky/main/binary-amd64/Packages.xz
+          python3 - "$WORK/debian-apt-record.json" "$WORK/Packages.xz" "$WORK/cosign-record.json" <<'PY'
+          import hashlib,json,lzma,sys
+          release,index,out=sys.argv[1:]
+          r=json.load(open(release)); raw=open(index,"rb").read()
+          assert hashlib.sha256(raw).hexdigest()==r["packages_sha256"],"Packages.xz hash differs from signed InRelease"
+          assert len(raw)==r["packages_size"],"Packages.xz size differs from signed InRelease"
+          text=lzma.decompress(raw).decode("utf-8")
+          matches=[]
+          for block in text.split("\n\n"):
+              d={}
+              for line in block.splitlines():
+                  if line and not line[0].isspace() and ": " in line:
+                      k,v=line.split(": ",1); d[k]=v
+                  elif line[:1].isspace() and d: d[next(reversed(d))]+="\n"+line[1:]
+              if d.get("Package")=="cosign" and d.get("Version")=="3.1.1-3" and d.get("Architecture")=="amd64": matches.append(d)
+          assert len(matches)==1,"exact cosign package index record is not unique"
+          d=matches[0]
+          for key in ("Filename","SHA256","Size","Depends"): assert key in d,"missing authenticated package field: "+key
+          assert d["Filename"].startswith("pool/main/c/cosign/") and ".." not in d["Filename"],"unexpected package path"
+          json.dump({k:d.get(k) for k in ("Package","Version","Architecture","Source","Filename","SHA256","Size","Depends","Pre-Depends","Recommends","Built-Using")},open(out,"w"),sort_keys=True)
+          print("DEBIAN_PACKAGES_INDEX=AUTHENTICATED", "SHA256="+hashlib.sha256(raw).hexdigest(), "SIZE="+str(len(raw)))
+          print("COSIGN_INDEX_RECORD="+" ".join(k+"="+str(d.get(k,"ABSENT")) for k in ("Package","Version","Architecture","Filename","SHA256","Size","Depends")))
+          PY
+          FILENAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Filename"])' "$WORK/cosign-record.json")"
+          COSIGN_DEB="$WORK/cosign.deb"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$COSIGN_DEB" "https://deb.debian.org/debian/$FILENAME"
+          EXPECTED_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["SHA256"])' "$WORK/cosign-record.json")"
+          EXPECTED_SIZE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Size"])' "$WORK/cosign-record.json")"
+          echo "$EXPECTED_SHA  $COSIGN_DEB" | sha256sum -c -
+          test "$(stat -c %s "$COSIGN_DEB")" = "$EXPECTED_SIZE"
+          dpkg-deb -f "$COSIGN_DEB" Package Version Architecture Source Depends Pre-Depends Built-Using | tee "$WORK/cosign-package-fields.txt"
+          test "$(dpkg-deb -f "$COSIGN_DEB" Package)" = cosign
+          test "$(dpkg-deb -f "$COSIGN_DEB" Version)" = "$COSIGN_DEBIAN_VERSION"
+          test "$(dpkg-deb -f "$COSIGN_DEB" Architecture)" = amd64
+          echo 'COSIGN_PACKAGE_SHA256=PASS_AGAINST_SIGNED_PACKAGES_INDEX'
+          echo 'COSIGN_CANDIDATE_EXECUTION=NOT_RUN'
+          echo 'COSIGN_PACKAGE_INSTALLATION=NOT_RUN'
+
+          # Simulate dependency closure from only the authenticated Debian Forky index.
+          printf 'deb [arch=amd64 signed-by=%s] https://deb.debian.org/debian forky main\n' "$KEYRING" > "$WORK/debian-sources/forky.list"
+          : > "$WORK/empty-status/status"
+          apt-get -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/debian-sources" -o "Dir::State::lists=$WORK/debian-lists" -o "Dir::State::status=$WORK/empty-status/status" -o "Dir::Cache=$WORK/debian-cache" -o APT::Get::List-Cleanup=0 -o APT::Get::AllowUnauthenticated=false update | tee "$WORK/debian-apt-update.txt"
+          apt-get -s --no-install-recommends -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/debian-sources" -o "Dir::State::lists=$WORK/debian-lists" -o "Dir::State::status=$WORK/empty-status/status" -o "Dir::Cache=$WORK/debian-cache" -o APT::Get::AllowUnauthenticated=false install "$COSIGN_DEB" | tee "$WORK/dependency-simulation.txt"
+          if grep -Eq '^Remv ' "$WORK/dependency-simulation.txt"; then echo 'DEBIAN_DEPENDENCY_CLOSURE=BLOCKED_REMOVALS_PROPOSED'; else echo 'DEBIAN_DEPENDENCY_CLOSURE=SIMULATED_ONLY; NO_INSTALL'; fi
+
+          # Inspect Go build metadata without invoking Cosign.
+          dpkg-deb -x "$COSIGN_DEB" "$WORK/package-root"
+          COSIGN_BIN="$WORK/package-root/usr/bin/cosign"
+          test -f "$COSIGN_BIN"
+          COSIGN_BIN_SHA="$(sha256sum "$COSIGN_BIN" | awk '{print $1}')"
+          echo "COSIGN_BINARY_SHA256=$COSIGN_BIN_SHA"
+          if command -v go >/dev/null 2>&1; then
+            go version -m "$COSIGN_BIN" | tee "$WORK/cosign-buildinfo.txt"
+          else
+            echo 'COSIGN_BUILDINFO=NOT_AVAILABLE_GO_TOOL_ABSENT'
+            : > "$WORK/cosign-buildinfo.txt"
+          fi
+
+          # Query OSV for the package's embedded Go modules and toolchain standard library.
+          python3 - "$WORK/cosign-buildinfo.txt" "$WORK/go-queries.json" <<'PY'
+          import json,re,sys
+          lines=open(sys.argv[1],encoding="utf-8").read().splitlines(); queries=[]; go_version=None
+          for line in lines:
+              m=re.search(r": go(\d+\.\d+(?:\.\d+)?)\s*$",line)
+              if m: go_version=m.group(1)
+              m=re.match(r"\s*dep\s+(\S+)\s+(\S+)",line)
+              if m: queries.append({"package":{"name":m.group(1),"ecosystem":"Go"},"version":m.group(2)})
+          if go_version: queries.append({"package":{"name":"stdlib","ecosystem":"Go"},"version":go_version})
+          json.dump({"queries":queries},open(sys.argv[2],"w"))
+          print("COSIGN_GO_MODULES_QUERIED="+str(len(queries)-(1 if go_version else 0)),"GO_STDLIB_VERSION="+(go_version or "UNKNOWN"),"OSV_INPUT_COUNT="+str(len(queries)))
+          if not go_version: raise SystemExit("Go toolchain version unavailable; vulnerability gate cannot be completed")
+          PY
+          curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/go-queries.json" https://api.osv.dev/v1/querybatch -o "$WORK/go-osv.json"
+          python3 - "$WORK/go-queries.json" "$WORK/go-osv.json" <<'PY'
+          import json,sys
+          q,r=(json.load(open(p)) for p in sys.argv[1:]); hits=[]
+          for p,x in zip(q["queries"],r["results"]):
+              for v in x.get("vulns",[]): hits.append((p["package"]["name"],p.get("version",""),v["id"]))
+          print("COSIGN_OSV_QUERIED="+str(len(q["queries"]))+" COSIGN_OSV_ADVISORIES="+str(len(hits)))
+          for h in hits: print("COSIGN_OSV_ADVISORY="+" | ".join(h))
+          if hits: print("COSIGN_DEPENDENCY_SECURITY=BLOCKED_PENDING_APPLICABILITY_AND_PATCH_REVIEW")
+          else: print("COSIGN_DEPENDENCY_SECURITY=NO_OSV_MATCH_IN_THIS_SNAPSHOT; NOT_A_GENERAL_SECURITY_CLEARANCE")
+          PY
+
+          # Preserve Debian Security Tracker status as a distinct official data source.
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/debian-tracker.html" https://security-tracker.debian.org/tracker/source-package/cosign
+          python3 - "$WORK/debian-tracker.html" <<'PY'
+          from html.parser import HTMLParser
+          import sys
+          class Rows(HTMLParser):
+              def __init__(self): super().__init__(); self.rows=[]; self.row=None; self.cell=None
+              def handle_starttag(self,tag,attrs):
+                  if tag=="tr": self.row=[]
+                  elif tag in ("td","th") and self.row is not None: self.cell=[]
+              def handle_data(self,data):
+                  if self.cell is not None: self.cell.append(data.strip())
+              def handle_endtag(self,tag):
+                  if tag in ("td","th") and self.cell is not None:
+                      self.row.append(" ".join(x for x in self.cell if x)); self.cell=None
+                  elif tag=="tr" and self.row is not None:
+                      self.rows.append(self.row); self.row=None
+          p=Rows(); p.feed(open(sys.argv[1],encoding="utf-8").read())
+          header=next((r for r in p.rows if "forky" in [x.lower() for x in r]),None)
+          if not header: raise SystemExit("Debian tracker table has no Forky column")
+          idx=[x.lower() for x in header].index("forky"); issues=[]
+          for row in p.rows:
+              if row and row[0].startswith("CVE-"):
+                  status=row[idx] if len(row)>idx else "MISSING"
+                  issues.append((row[0],status))
+                  print("DEBIAN_TRACKER_ISSUE="+row[0]+" FORKY="+status)
+          if not issues: raise SystemExit("Debian tracker returned no Cosign CVE rows")
+          unresolved=[x for x in issues if x[1].lower()!="fixed"]
+          print("DEBIAN_TRACKER_CVE_COUNT="+str(len(issues)),"DEBIAN_TRACKER_UNRESOLVED="+str(len(unresolved)))
+          if unresolved: print("DEBIAN_TRACKER_SECURITY=BLOCKED_REVIEW_REQUIRED")
+          else: print("DEBIAN_TRACKER_SECURITY=ALL_LISTED_FOR_FORKY_FIXED; SNAPSHOT_ONLY")
+          PY
+
+          echo 'SIGSTORE_TUF_REQUIRED=YES; TUF_ROOT_AND_TARGET_BINDING_NOT_RECONCILED'
+          echo 'BUILD_PROVENANCE=DEBIAN_ARCHIVE_AUTHENTICATED; SOURCE_TO_BINARY_ATTESTATION_NOT_ASSESSED'
+          echo 'VERIFIER_ACCEPTANCE=BLOCKED_PENDING_SECURITY_REVIEW_TUF_ROOT_RECONCILIATION_AND_PRIMARY_EXECUTION_EVIDENCE'
+          echo 'WORKFLOW_RESULT=EVIDENCE_COLLECTION_ONLY; NO_TRUST_ACCEPTANCE'
