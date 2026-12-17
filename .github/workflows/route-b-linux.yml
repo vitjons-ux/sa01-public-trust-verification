@@ -407,6 +407,7 @@ jobs:
           dpkg-deb -x "$KEY_DEB" "$WORK/keyring"
           KEYRING="$WORK/keyring/usr/share/keyrings/debian-archive-keyring.gpg"
           test -f "$KEYRING"
+          UBUNTU_KEYRING="$KEYRING"
           KEYRING_SHA="$(sha256sum "$KEYRING" | awk '{print $1}')"
           echo "DEBIAN_ARCHIVE_KEYRING_SHA256=$KEYRING_SHA"
           gpg --batch --show-keys --with-colons "$KEYRING" | awk -F: '$1=="fpr" {print toupper($10)}' | sort -u | tee "$WORK/debian-key-fingerprints.txt"
@@ -426,10 +427,15 @@ jobs:
           echo 'DEBIAN_ARCHIVE_KEY_INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED'
 
           curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/forky-InRelease" https://deb.debian.org/debian/dists/forky/InRelease
-          gpgv --status-fd=1 --keyring "$KEYRING" "$WORK/forky-InRelease" 2>&1 | tee "$WORK/forky-gpgv.txt"
-          SIGNER_PRIMARY_FPR="$(awk '$2=="VALIDSIG" {if (NF>=12) print toupper($12); else print toupper($3)}' "$WORK/forky-gpgv.txt" | sort -u)"
-          test "$SIGNER_PRIMARY_FPR" = "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR"
-          echo "DEBIAN_ARCHIVE_SIGNER_PRIMARY_FPR=$SIGNER_PRIMARY_FPR"
+          if [[ "$KEYRING" == "$UBUNTU_KEYRING" ]]; then
+            gpgv --status-fd=1 --keyring "$KEYRING" "$WORK/forky-InRelease" 2>&1 | tee "$WORK/forky-gpgv.txt"
+          else
+            # Forky InRelease carries signatures from both the active Trixie archive key and its predecessor.
+            gpgv --status-fd=1 --keyring "$UBUNTU_KEYRING" --keyring "$KEYRING" "$WORK/forky-InRelease" 2>&1 | tee "$WORK/forky-gpgv.txt"
+          fi
+          SIGNER_PRIMARY_FPRS="$(awk '$2=="VALIDSIG" {if (NF>=12) print toupper($12); else print toupper($3)}' "$WORK/forky-gpgv.txt" | sort -u)"
+          grep -Fxq "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR" <<< "$SIGNER_PRIMARY_FPRS"
+          while IFS= read -r SIGNER_PRIMARY_FPR; do echo "DEBIAN_ARCHIVE_SIGNER_PRIMARY_FPR=$SIGNER_PRIMARY_FPR"; done <<< "$SIGNER_PRIMARY_FPRS"
           sed '/^-----BEGIN PGP SIGNATURE-----/,$d' "$WORK/forky-InRelease" > "$WORK/forky-InRelease.clear"
           python3 - "$WORK/forky-InRelease.clear" "$WORK/debian-apt-record.json" <<'PY'
           from datetime import datetime,timedelta,timezone

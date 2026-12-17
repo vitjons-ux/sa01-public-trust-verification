@@ -65,9 +65,13 @@ jobs:
           $imageTag = "$env:ImageOS/$tagVersion"
           $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2025-Readme.md'
           $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2025-Readme.md"
+          Write-Host "OFFICIAL_RUNNER_IMAGE_README_URI=$readmeUri"
           Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
           $readme = Get-Content -LiteralPath $readmePath -Raw
-          if ($readme -notmatch [regex]::Escape("Image Version: $env:ImageVersion")) {
+          $readmeVersionLine = ($readme -split "\r?\n" | Where-Object { $_ -match '^\s*-\s*Image Version:' } | Select-Object -First 1)
+          $readmeVersion = ($readmeVersionLine -replace '^\s*-\s*Image Version:\s*','').Trim()
+          Write-Host "OFFICIAL_RUNNER_README_VERSION=$readmeVersion"
+          if ($readmeVersion -cne $env:ImageVersion) {
               throw 'OFFICIAL_RUNNER_IMAGE_README_MISMATCH'
           }
           Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$imageTag"
