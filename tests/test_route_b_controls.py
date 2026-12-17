@@ -1,7 +1,9 @@
 import json
+import lzma
 import unittest
 
 from scripts.route_b_controls import GateBlocked, final_status, kms_status, parse_osv_batch, security_status
+from scripts.openssl_trust_bridge import EvidenceBlocked, cleartext_body, package_stanzas, release_sha256_entries, select_package
 
 
 def payload(n=1):
@@ -100,6 +102,39 @@ class RouteBControls(unittest.TestCase):
         workflow = Path(".github/workflows/route-b-linux.yml").read_text(encoding="utf-8")
         self.assertIn("branches: [main]", workflow)
         self.assertIn("github.event_name != 'push' && github.event.inputs.workstream != 'linux'", workflow)
+
+    def test_debian_to_ubuntu_bridge_is_the_openssl_workflow_entrypoint(self):
+        from pathlib import Path
+        workflow = Path(".github/workflows/route-b-openssl.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/openssl_trust_bridge.py", workflow)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", workflow)
+        self.assertNotIn("openssl dgst", workflow)
+        self.assertNotIn("cosign ", workflow)
+
+    def test_clear_signed_release_body_extraction(self):
+        value = ("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
+                 "Suite: noble\nCodename: noble\n\n"
+                 "-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
+        self.assertEqual(cleartext_body(value.encode()), "Suite: noble\nCodename: noble\n")
+
+    def test_release_sha256_duplicate_path_blocks(self):
+        release = "SHA256:\n " + "a" * 64 + " 10 main/binary-amd64/Packages.xz\n " + "b" * 64 + " 10 main/binary-amd64/Packages.xz\nMD5Sum:\n"
+        with self.assertRaises(EvidenceBlocked):
+            release_sha256_entries(release)
+
+    def test_signed_package_index_selects_exact_keyring_record(self):
+        source = ("Package: ubuntu-keyring\nVersion: 2023.11.28.1-0.2\nArchitecture: all\n"
+                  "Filename: pool/main/u/ubuntu-keyring/ubuntu-keyring_2023.11.28.1-0.2_all.deb\n"
+                  "SHA256: " + "a" * 64 + "\n\n")
+        entries = package_stanzas(lzma.compress(source.encode()))
+        selected = select_package(entries, "ubuntu-keyring", "2023.11.28.1-0.2", "all")
+        self.assertEqual(selected["SHA256"], "a" * 64)
+
+    def test_duplicate_exact_package_records_block(self):
+        record = {"Package": "openssl", "Version": "3.0.13-0ubuntu3.18", "Architecture": "amd64",
+                  "Filename": "pool/main/o/openssl/openssl.deb", "SHA256": "a" * 64}
+        with self.assertRaises(EvidenceBlocked):
+            select_package([record, dict(record)], "openssl", "3.0.13-0ubuntu3.18", "amd64")
 
 
 if __name__ == "__main__":
