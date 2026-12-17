@@ -1,0 +1,88 @@
+name: SA01 Route A Environment Gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  environment-gate:
+    runs-on: windows-2025
+    timeout-minutes: 10
+
+    steps:
+      - name: Inspect Windows and SignTool
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host '=== SA01 EXTERNAL ENVIRONMENT ==='
+          Write-Host "UTC=$([DateTime]::UtcNow.ToString('o'))"
+          Write-Host "RUN_ID=$env:GITHUB_RUN_ID"
+          Write-Host "RUN_ATTEMPT=$env:GITHUB_RUN_ATTEMPT"
+          Write-Host "COMMIT_SHA=$env:GITHUB_SHA"
+          Write-Host "RUNNER_OS=$env:RUNNER_OS"
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
+          Write-Host "IMAGE_OS=$env:ImageOS"
+          Write-Host "IMAGE_VERSION=$env:ImageVersion"
+
+          $OS = Get-ItemProperty `
+            'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+
+          $Build = "$($OS.CurrentBuildNumber).$($OS.UBR)"
+
+          Write-Host "WINDOWS_BUILD=$Build"
+          Write-Host "WINDOWS_PRODUCT=$($OS.ProductName)"
+
+          $MinimumBuild = [version]'26100.34029'
+          $ActualBuild = [version]$Build
+
+          if ($OS.CurrentBuildNumber -ne '26100' -or
+              $ActualBuild -lt $MinimumBuild) {
+              throw 'WINDOWS_BUILD_GATE_REJECTED'
+          }
+
+          Write-Host 'REQUIRED_BUILD_GATE=PASS'
+
+          $SDK = Join-Path ${env:ProgramFiles(x86)} `
+            'Windows Kits\10\bin'
+
+          $Candidate = Join-Path $SDK `
+            '10.0.26100.0\x64\signtool.exe'
+
+          if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+              throw 'EXPECTED_SIGNTOOL_NOT_FOUND'
+          }
+
+          $Item = Get-Item -LiteralPath $Candidate
+
+          $Signature = Get-AuthenticodeSignature `
+            -LiteralPath $Candidate
+
+          $Hash = (
+            Get-FileHash `
+              -LiteralPath $Candidate `
+              -Algorithm SHA256
+          ).Hash.ToLowerInvariant()
+
+          Write-Host "SIGNTOOL_VERSION=$($Item.VersionInfo.FileVersion)"
+          Write-Host "SIGNTOOL_SHA256=$Hash"
+          Write-Host "SIGNTOOL_SIGNATURE=$($Signature.Status)"
+
+          if ($Signature.SignerCertificate) {
+            Write-Host "SIGNER=$($Signature.SignerCertificate.Subject)"
+            Write-Host "SIGNER_THUMBPRINT=$($Signature.SignerCertificate.Thumbprint)"
+          }
+
+          if ($Signature.Status -ne 'Valid') {
+              throw 'SIGNTOOL_SIGNATURE_GATE_REJECTED'
+          }
+
+          Write-Host 'SIGNTOOL_INVENTORY=COMPLETED'
+          Write-Host 'SIGNTOOL_EXECUTION=NOT_RUN'
+          Write-Host 'GO_MSI_DOWNLOAD=NOT_RUN'
+          Write-Host 'GO_MSI_VERIFICATION=NOT_RUN'
+          Write-Host 'JARVIS_DATA_TRANSFER=NONE'
+          Write-Host 'VERIFIER_ACCEPTANCE=PENDING_REVIEW'
+          Write-Host 'PRODUCTION_AUTHORIZATION=NOT_GRANTED'
