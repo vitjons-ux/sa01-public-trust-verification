@@ -265,8 +265,22 @@ jobs:
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64" --repo sigstore/cosign --format json
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64-kms.sigstore.json" --repo sigstore/cosign --format json
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64.sigstore.json" --repo sigstore/cosign --format json
-          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-workflow sigstore/cosign/.github/workflows/release.yml --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-build-attestation.json"
-          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-repo sigstore/cosign --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-attestation.json"
+          set +e
+          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-workflow sigstore/cosign/.github/workflows/release.yml --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json > "$WORK/cosign-build-attestation.json" 2>&1
+          SLSA_RC=$?
+          set -e
+          if [[ "$SLSA_RC" == 0 ]]; then
+            cat "$WORK/cosign-build-attestation.json"
+            slsa_status=VERIFIED
+          elif grep -Fq 'Error: HTTP 404: Not Found' "$WORK/cosign-build-attestation.json"; then
+            cat "$WORK/cosign-build-attestation.json"
+            echo "COSIGN_SLSA_BUILD_ATTESTATION=NOT_FOUND"
+            slsa_status=NOT_FOUND
+          else
+            cat "$WORK/cosign-build-attestation.json"
+            echo "COSIGN_SLSA_BUILD_ATTESTATION=VERIFICATION_ERROR EXIT_CODE=$SLSA_RC"
+            exit "$SLSA_RC"
+          fi
           go version -m "$D/cosign-linux-amd64" | tee "$WORK/cosign-buildinfo.txt"
           python3 - "$WORK/cosign-buildinfo.txt" "$WORK/cosign-modules.json" <<'PY'
           import json,re,sys
@@ -286,9 +300,12 @@ jobs:
           for h in hits:print("COSIGN_OSV_ADVISORY="+" | ".join(h))
           if hits:sys.exit(42)
           PY
+          echo "slsa_status=$slsa_status" >> "$GITHUB_OUTPUT"
+          echo "tuf_key_binding=NOT_AUTHENTICATED" >> "$GITHUB_OUTPUT"
           echo "cosign=true" >> "$GITHUB_OUTPUT"
 
       - name: OpenSSL KMS signature verification
+        id: kms
         if: steps.cosign.outputs.cosign == 'true'
         shell: bash
         run: |
@@ -301,6 +318,7 @@ jobs:
           sha256sum "$D/artifact.pub"
           echo "KMS_SIGNATURE_RESULT=CRYPTOGRAPHIC_CHECK_ONLY"
           echo "ARTIFACT_PUB_TUF_TARGET_BINDING=NOT_AUTHENTICATED; TRUST_ACCEPTANCE=BLOCKED"
+          echo "result=CRYPTOGRAPHICALLY_VALID" >> "$GITHUB_OUTPUT"
 
       - name: Final limitations
         if: always()
@@ -309,4 +327,10 @@ jobs:
           echo "Only public artifact and runner metadata were accessed."
           echo "No system package installation; Cosign executable not run; no Docker or test execution."
           echo "OpenSSL KMS success is not trusted until artifact.pub TUF target binding is authenticated."
+          echo "COSIGN_SLSA_BUILD_ATTESTATION=${{ steps.cosign.outputs.slsa_status || 'NOT_RECORDED' }}"
+          echo "COSIGN_TUF_ARTIFACT_KEY_BINDING=${{ steps.cosign.outputs.tuf_key_binding || 'NOT_VERIFIED' }}"
+          echo "COSIGN_KMS_SIGNATURE=${{ steps.kms.outputs.result || 'NOT_RUN' }}"
+          echo "INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED"
+          echo "FINAL_ACCEPTANCE=BLOCKED"
           echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
+          exit 1
