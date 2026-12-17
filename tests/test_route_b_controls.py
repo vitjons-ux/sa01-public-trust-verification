@@ -3,7 +3,7 @@ import lzma
 import unittest
 
 from scripts.route_b_controls import GateBlocked, final_status, kms_status, parse_osv_batch, security_status
-from scripts.openssl_trust_bridge import (EvidenceBlocked, cleartext_body, package_stanzas,
+from scripts.openssl_trust_bridge import (DEBIAN_TRIXIE_MAX_AGE_HOURS, EvidenceBlocked, cleartext_body, package_stanzas,
                                           release_sha256_entries, select_package, validate_gpgv_status)
 
 
@@ -166,6 +166,9 @@ class RouteBControls(unittest.TestCase):
                   f"[GNUPG:] BADSIG {'D' * 16} Invalid signature\n")
         with self.assertRaises(EvidenceBlocked):
             validate_gpgv_status(output, 1, fprs)
+
+    def test_debian_stable_without_valid_until_uses_finite_max_age(self):
+        self.assertEqual(DEBIAN_TRIXIE_MAX_AGE_HOURS, 720)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ DEBIAN_ARCHIVE_KEY_SHA256 = "6f1d277429dd7ffedcc6f8688a7ad9a458859b1139ffa026d1e
 UBUNTU_ARCHIVE_FPR = "F6ECB3762474EDA9D21B7022871920D1991BC93C"
 UBUNTU_KEYRING_VERSION = "2023.11.28.1-0.2"
 OPENSSL_MIN_VERSION = "3.0.13-0ubuntu3.18"
+DEBIAN_TRIXIE_MAX_AGE_HOURS = 30 * 24
 
 
 class EvidenceBlocked(RuntimeError):
@@ -269,8 +270,13 @@ def main() -> int:
             "ARCHIVE_KEY_SHA256_SOURCE=https://lists.debian.org/debian-devel-announce/2025/04/msg00001.html\n",
             encoding="utf-8")
         debian_url = f"{DEBIAN_BASE}/dists/trixie/InRelease"
+        (evidence / "debian-freshness-policy.txt").write_text(
+            f"VALID_UNTIL_REQUIRED=NO\nMAX_AGE_HOURS={DEBIAN_TRIXIE_MAX_AGE_HOURS}\n"
+            "RATIONALE=Debian stable InRelease omits Valid-Until; use a finite local maximum age.\n",
+            encoding="utf-8")
         _, debian_release = verify_release(debian_url, keyring, (DEBIAN_ARCHIVE_FPR, DEBIAN_STABLE_FPR), evidence,
-                                           "debian-trixie", "stable", "trixie")
+                                           "debian-trixie", "stable", "trixie",
+                                           DEBIAN_TRIXIE_MAX_AGE_HOURS)
         debian_index_path = "main/binary-amd64/Packages.xz"
         debian_index = authenticated_index(f"{DEBIAN_BASE}/dists/trixie", debian_release, debian_index_path, evidence, "debian-trixie")
         debian_entry = select_package(package_stanzas(debian_index), "ubuntu-keyring", UBUNTU_KEYRING_VERSION, "all")
