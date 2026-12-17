@@ -1,0 +1,163 @@
+name: SA01 Route A Windows Server 2022 inventory
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  environment-gate-2022:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Inspect Windows Server 2022 and installed SDK signing tools
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -cne 'vitjons-ux/sa01-public-trust-verification' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
+            throw 'UNEXPECTED_WORKFLOW_CONTEXT'
+          }
+          Write-Host "UTC=$([DateTime]::UtcNow.ToString('o'))"
+          Write-Host "RUN_ID=$env:GITHUB_RUN_ID"
+          Write-Host "RUN_ATTEMPT=$env:GITHUB_RUN_ATTEMPT"
+          Write-Host "COMMIT_SHA=$env:GITHUB_SHA"
+          Write-Host "WORKFLOW_SHA=$env:GITHUB_WORKFLOW_SHA"
+          Write-Host "RUNNER_OS=$env:RUNNER_OS"
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
+          Write-Host "IMAGE_OS=$env:ImageOS"
+          Write-Host "IMAGE_VERSION=$env:ImageVersion"
+          Write-Host 'SIGNTOOL_EXECUTION=NOT_RUN'
+          Write-Host 'GO_MSI_DOWNLOAD=NOT_RUN'
+          Write-Host 'GO_MSI_VERIFICATION=NOT_RUN'
+          Write-Host 'VERIFIER_ACCEPTANCE=PENDING_REVIEW'
+          Write-Host 'PRODUCTION_AUTHORIZATION=NOT_GRANTED'
+
+          $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          Write-Host "WINDOWS_BUILD=$($os.CurrentBuildNumber).$($os.UBR)"
+          Write-Host "WINDOWS_PRODUCT=$($os.ProductName)"
+          # KB5133464 covers CVE-2026-122747 and the earlier CVE-2026-119867.
+          Write-Host 'REQUIRED_WINDOWS_BUILD=20348.6016'
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+              [string]::IsNullOrWhiteSpace($env:ImageVersion) -or
+              $os.ProductName -notmatch '^Windows Server 2022\b' -or
+              $os.CurrentBuildNumber -cne '20348' -or
+              $os.UBR -isnot [int] -or $os.UBR -lt 6016) {
+            throw 'WINDOWS_BUILD_GATE_REJECTED'
+          }
+          Write-Host 'REQUIRED_BUILD_GATE=PASS'
+
+          # Inspect only the preinstalled GitHub CLI. Never invoke it.
+          Write-Host 'GH_EXECUTION=NOT_RUN'
+          try {
+            $ghRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+            $ghDir = Join-Path $ghRoot 'GitHub CLI'
+            $ghExe = Join-Path $ghDir 'gh.exe'
+            foreach ($p in @($ghRoot, $ghDir, $ghExe)) {
+              if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'GH_REPARSE_POINT_REJECTED'
+              }
+            }
+            $ghFile = Get-Item -LiteralPath $ghExe
+            $ghHash = (Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            $ghSig = Get-AuthenticodeSignature -LiteralPath $ghExe
+            $ghVersion = $ghFile.VersionInfo
+            if ((Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash -ine $ghHash) {
+              throw 'GH_CHANGED_DURING_INVENTORY'
+            }
+            Write-Host "GH_PATH=$ghExe"
+            Write-Host "GH_SHA256=$ghHash"
+            Write-Host "GH_FILE_VERSION=$($ghVersion.FileVersion)"
+            Write-Host "GH_PRODUCT_VERSION=$($ghVersion.ProductVersion)"
+            Write-Host "GH_SIGNATURE=$($ghSig.Status)"
+            if ($null -ne $ghSig.SignerCertificate) {
+              Write-Host "GH_SIGNER=$($ghSig.SignerCertificate.Subject)"
+              Write-Host "GH_CERT_SHA256=$($ghSig.SignerCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
+            }
+            $installed = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -Name DisplayName,DisplayVersion -ErrorAction SilentlyContinue
+            foreach ($entry in $installed) {
+              if ($entry.PSObject.Properties['DisplayName'] -and $entry.DisplayName -eq 'GitHub CLI' -and
+                  $entry.PSObject.Properties['DisplayVersion'] -and $entry.DisplayVersion -match '^\d+(\.\d+){1,3}$') {
+                Write-Host "GH_REGISTERED_VERSION=$($entry.DisplayVersion)"
+              }
+            }
+          } catch {
+            Write-Host "GH_METADATA_INCOMPLETE=$($_.Exception.GetType().Name)"
+          }
+          Write-Host 'GH_TRUST=NOT_ESTABLISHED'
+
+          $root = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+          if ([string]::IsNullOrWhiteSpace($root)) { throw 'SDK_ROOT_UNAVAILABLE' }
+          $bin = Join-Path $root 'Windows Kits\10\bin'
+          $expected = '10.0.26100.0'
+          $expectedFound = $false
+          foreach ($sdk in @($expected, '10.0.22621.0', '10.0.19041.0', '10.0.17763.0')) {
+            $dir = $root
+            $found = $true
+            foreach ($part in @('Windows Kits','10','bin',$sdk,'x64','signtool.exe')) {
+              $dir = Join-Path $dir $part
+              if (-not (Test-Path -LiteralPath $dir -ErrorAction Stop)) {
+                $found = $false
+                break
+              }
+              $item = Get-Item -LiteralPath $dir -Force
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'SDK_REPARSE_POINT_REJECTED'
+              }
+            }
+            if (-not $found) {
+              Write-Host "SDK_SIGNTOOL_NOT_FOUND=$sdk"
+              continue
+            }
+            if ($item.PSIsContainer) { throw 'EXPECTED_FILE_REQUIRED' }
+            $candidate = $item.FullName
+            if ($candidate -ine (Join-Path $bin "$sdk\x64\signtool.exe")) {
+              throw 'UNEXPECTED_SIGNTOOL_PATH'
+            }
+            $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+            $signature = Get-AuthenticodeSignature -LiteralPath $candidate
+            $version = $item.VersionInfo.FileVersion
+            if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ine $hash) {
+              throw 'SIGNTOOL_CHANGED_DURING_INVENTORY'
+            }
+            Write-Host "SDK_VERSION=$sdk"
+            Write-Host "SIGNTOOL_PATH=$candidate"
+            Write-Host "SIGNTOOL_VERSION=$version"
+            Write-Host "SIGNTOOL_PRODUCT_VERSION=$($item.VersionInfo.ProductVersion)"
+            Write-Host "SIGNTOOL_SHA256=$hash"
+            Write-Host "SIGNTOOL_SIGNATURE=$($signature.Status)"
+            Write-Host "SIGNATURE_TYPE=$($signature.SignatureType)"
+            $leaf = $signature.SignerCertificate
+            if ($null -ne $leaf) {
+              Write-Host "SIGNER=$($leaf.Subject)"
+              Write-Host "SIGNER_ISSUER=$($leaf.Issuer)"
+              Write-Host "SIGNER_SERIAL=$($leaf.SerialNumber)"
+              Write-Host "SIGNER_FROM_UTC=$($leaf.NotBefore.ToUniversalTime().ToString('o'))"
+              Write-Host "SIGNER_UNTIL_UTC=$($leaf.NotAfter.ToUniversalTime().ToString('o'))"
+              foreach ($ext in $leaf.Extensions) {
+                if ($ext -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+                  foreach ($oid in $ext.EnhancedKeyUsages) {
+                    Write-Host "SIGNER_EKU=$($oid.Value)"
+                  }
+                }
+              }
+              Write-Host "SIGNER_THUMBPRINT=$($leaf.Thumbprint)"
+              Write-Host "SIGNER_CERT_SHA256=$($leaf.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
+            }
+            if ($signature.Status -ne 'Valid' -or $null -eq $leaf -or
+                $leaf.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or
+                [string]::IsNullOrWhiteSpace($version)) {
+              throw 'SIGNTOOL_INVENTORY_GATE_REJECTED'
+            }
+            if ($sdk -ceq $expected) {
+              $expectedFound = $true
+              Write-Host 'SIGNTOOL_INVENTORY=COMPLETED'
+              break
+            }
+            Write-Host 'ALTERNATE_SDK=INVENTORY_ONLY'
+          }
+          if (-not $expectedFound) {
+            throw 'EXPECTED_SIGNTOOL_NOT_FOUND'
+          }
