@@ -31,6 +31,12 @@ jobs:
           printf 'OS=%s VERSION=%s ARCH=%s IMAGEOS=%s IMAGEVERSION=%s\n' "$ID" "$VERSION_ID" "$(dpkg --print-architecture)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee "$E/runner.txt"
           gpgv --version | head -n 1 | tee -a "$E/runner.txt"
           cp /etc/apt/sources.list.d/ubuntu.sources "$W/sources/ubuntu.sources"
+          sed -E -i '/^Suites:/ s/(^|[[:space:]])noble-backports([[:space:]]|$)/ /g' "$W/sources/ubuntu.sources"
+          if awk '/^Suites:/ {for (i=2;i<=NF;i++) if ($i=="noble-backports") found=1} END {exit !found}' "$W/sources/ubuntu.sources"; then
+            echo 'APT_SOURCES_UNEXPECTED_BACKPORTS=FAIL'
+            exit 1
+          fi
+          awk '/^Suites:/ {sub(/^Suites:[[:space:]]*/, ""); print "APT_SUITES=" $0}' "$W/sources/ubuntu.sources" | tee "$E/apt-suites.txt"
           apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" -o "Dir::Cache=$W/cache" -o APT::Get::List-Cleanup=0 update | tee "$E/apt-update.txt"
           INREL="$W/lists/archive.ubuntu.com_ubuntu_dists_noble_InRelease"
           SECINREL="$W/lists/security.ubuntu.com_ubuntu_dists_noble-security_InRelease"
