@@ -59,15 +59,23 @@ jobs:
             python3 - "$f" <<'PY'
           from datetime import datetime, timedelta, timezone
           from email.utils import parsedate_to_datetime
-          import re,sys
+          import os,re,sys
           data=open(sys.argv[1],encoding="utf-8").read()
-          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Date|Valid-Until):\s*(.+)$",data,re.M)}
+          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Date|Valid-Until|Suite|Codename):\s*(.+)$",data,re.M)}
+          name=os.path.basename(sys.argv[1])
+          expected=next((suite for suite in ("noble-security","noble-updates","noble") if name.endswith("_dists_"+suite+"_InRelease")),None)
+          assert expected is not None, "unrecognized InRelease suite"
+          assert fields.get("Suite")==expected and fields.get("Codename")=="noble", "InRelease suite identity mismatch"
           now=datetime.now(timezone.utc); date=parsedate_to_datetime(fields["Date"])
           assert date <= now + timedelta(minutes=5), "future-dated InRelease"
           until=fields.get("Valid-Until")
           if until: assert now <= parsedate_to_datetime(until), "expired InRelease"
-          else: assert now-date <= timedelta(hours=24), "missing Valid-Until and metadata exceeds 24-hour window"
-          print("INRELEASE_FRESHNESS=PASS_WITH_LIMITATIONS", "VALID_UNTIL="+(until or "ABSENT"))
+          elif expected == "noble":
+            print("INRELEASE_FRESHNESS=STATIC_BASE_RELEASE_WITHOUT_VALID_UNTIL", "SUITE="+expected, "DATE="+fields["Date"])
+          else:
+            assert now-date <= timedelta(hours=24), "missing Valid-Until and update/security metadata exceeds 24-hour window"
+            print("INRELEASE_FRESHNESS=PASS_WITH_LIMITATIONS", "SUITE="+expected, "VALID_UNTIL=ABSENT")
+          if until: print("INRELEASE_FRESHNESS=PASS", "SUITE="+expected, "VALID_UNTIL="+until)
           PY
           done
           SSL_PATH="$(ldconfig -p | awk '$1=="libssl.so.3"{print $NF;exit}')"
