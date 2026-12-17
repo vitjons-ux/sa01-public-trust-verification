@@ -121,19 +121,29 @@ jobs:
           SIGNER_FPR="$(awk '$2=="VALIDSIG"{if(NF>=12) print $12; else print $3}' "$WORK/gh-gpgv.txt")"
           [[ "$SIGNER_FPR" == "$GH_KEY_FINGERPRINT" ]]
           sed '/^-----BEGIN PGP SIGNATURE-----/,$d' "$WORK/gh-InRelease" > "$WORK/gh-InRelease.clear"
-          grep -Fx 'Origin: GitHub CLI' "$WORK/gh-InRelease.clear"
-          grep -Fx 'Suite: stable' "$WORK/gh-InRelease.clear"
+          grep -Fx 'Origin: gh' "$WORK/gh-InRelease.clear"
+          grep -Fx 'Label: gh' "$WORK/gh-InRelease.clear"
           grep -Fx 'Codename: stable' "$WORK/gh-InRelease.clear"
+          grep -Fx 'Components: main' "$WORK/gh-InRelease.clear"
+          grep -Eq '^Architectures: .*amd64([[:space:]]|$)' "$WORK/gh-InRelease.clear"
           python3 - "$WORK/gh-InRelease.clear" <<'PY'
-          import datetime,re,sys
+          from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+          import re,sys
           text=open(sys.argv[1],encoding="utf-8").read()
-          fields={m.group(1):m.group(2) for m in re.finditer(r"^(Date|Valid-Until): (.+)$",text,re.M)}
-          assert "Date" in fields and "Valid-Until" in fields, "missing signed freshness fields"
-          now=datetime.datetime.now(datetime.timezone.utc)
-          date=datetime.datetime.strptime(fields["Date"],"%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
-          until=datetime.datetime.strptime(fields["Valid-Until"],"%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
-          assert date <= now + datetime.timedelta(minutes=5) and now <= until, "stale or future-dated metadata"
-          print("GH_INRELEASE_FRESHNESS=PASS", "DATE="+fields["Date"], "VALID_UNTIL="+fields["Valid-Until"])
+          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Origin|Label|Codename|Date|Valid-Until|Components|Architectures):\s*(.+)$",text,re.M)}
+          assert fields.get("Origin")=="gh" and fields.get("Label")=="gh" and fields.get("Codename")=="stable", "signed repository identity mismatch"
+          assert fields.get("Components")=="main" and "amd64" in fields.get("Architectures","").split(), "signed repository component or architecture mismatch"
+          assert "Date" in fields, "missing signed metadata Date"
+          now=datetime.now(timezone.utc)
+          date=parsedate_to_datetime(fields["Date"])
+          assert date <= now + timedelta(minutes=5), "signed metadata is future-dated"
+          valid_until=fields.get("Valid-Until")
+          if valid_until:
+              assert now <= parsedate_to_datetime(valid_until), "signed metadata is expired"
+          else:
+              assert now-date <= timedelta(hours=24), "signed metadata exceeds 24-hour maximum age; Valid-Until is absent"
+          print("GH_INRELEASE_FRESHNESS=PASS_WITH_LIMITATIONS", "DATE="+fields["Date"], "VALID_UNTIL="+(valid_until or "ABSENT"), "MAX_AGE_HOURS=24")
           PY
           curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/gh-Packages.gz" https://cli.github.com/packages/dists/stable/main/binary-amd64/Packages.gz
           python3 - "$WORK/gh-InRelease.clear" "$WORK/gh-Packages.gz" "$WORK" <<'PY'
