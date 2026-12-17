@@ -1,0 +1,302 @@
+name: Public GitHub CLI and Cosign Trust Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+concurrency:
+  group: public-artifact-trust-linux
+  cancel-in-progress: false
+
+jobs:
+  trust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_VERSION: "2.108.0"
+      COSIGN_VERSION: "3.1.6"
+      GH_KEY_FINGERPRINT: "7F38BBB59D064DBCB3D84D725612B36462313325"
+      GH_KEYRING_SHA256: "6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b"
+      GH_DEB_SHA256: "76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f"
+      COSIGN_LINUX_SHA256: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+      COSIGN_KMS_BUNDLE_SHA256: "08a51657fa371fa91b518c13ba3491402762b31f97e00dd1b4054a8222630faf"
+      COSIGN_KEYLESS_BUNDLE_SHA256: "018f5d1e338d5f360a805fa55d8a18a90243ea8f766f01d21ba0d154c99f7fc6"
+      COSIGN_RELEASE_KEY_SHA256: "f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126"
+    steps:
+      - name: Environment identity and fail-closed gate
+        id: env
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          mkdir -p "$WORK/lists/partial" "$WORK/cache/archives/partial" "$WORK/sources"
+          IMAGE_OS="$(printenv ImageOS || true)"
+          IMAGE_VERSION="$(printenv ImageVersion || true)"
+          { echo "RUNNER_OS=$RUNNER_OS"; echo "RUNNER_ARCH=$RUNNER_ARCH"; echo "ImageOS=$IMAGE_OS"; echo "ImageVersion=$IMAGE_VERSION"; echo "REPOSITORY=$GITHUB_REPOSITORY WORKFLOW_SHA=$GITHUB_SHA RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT ACTOR=$GITHUB_ACTOR"; id; uname -a; cat /etc/os-release
+            openssl version -a | head -n 2; gpgv --version | head -n 1; apt-get --version | head -n 1
+            dpkg-query -W -f='%v\n' ca-certificates openssl gpgv apt 2>/dev/null || true
+            sha256sum --version | head -n 1; command -v sha256sum; sha256sum "$(readlink -f "$(command -v sha256sum)")"; dpkg-query -S "$(readlink -f "$(command -v sha256sum)")" || true
+            sha256sum /etc/ssl/certs/ca-certificates.crt /usr/share/keyrings/ubuntu-archive-keyring.gpg
+            for x in openssl gpg gpgv apt-get go python3 jq curl unzip; do b="$(command -v "$x" || true)"; if [[ -n "$b" ]]; then printf 'TOOL=%s PATH=%s REALPATH=%s\n' "$x" "$b" "$(readlink -f "$b")"; sha256sum "$(readlink -f "$b")"; dpkg-query -S "$(readlink -f "$b")" || true; fi; done
+            command -v go && go version || true
+            command -v ubuntu-security-status && ubuntu-security-status || true
+          } | tee "$WORK/environment.txt"
+          . /etc/os-release
+          [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 && "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]]
+          [[ -n "$IMAGE_OS" && -n "$IMAGE_VERSION" && "$(id -u)" -ne 0 ]]
+          IMAGE_RELEASE_VERSION="$(cut -d. -f1-2 <<<"$IMAGE_VERSION")"
+          [[ "$IMAGE_RELEASE_VERSION" =~ ^[0-9]{8}\.[0-9]+$ ]]
+          IMAGE_TAG="ubuntu24/$IMAGE_RELEASE_VERSION"
+          git ls-remote https://github.com/actions/runner-images.git "refs/tags/$IMAGE_TAG" "refs/tags/$IMAGE_TAG^{}" | tee "$WORK/runner-image-tag.txt"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/Ubuntu2404-Readme.md" "https://raw.githubusercontent.com/actions/runner-images/$IMAGE_TAG/images/ubuntu/Ubuntu2404-Readme.md"
+          grep -F "Image Version: $IMAGE_VERSION" "$WORK/Ubuntu2404-Readme.md"
+          sha256sum "$WORK/Ubuntu2404-Readme.md"
+          curl --proto '=https' --tlsv1.2 -fsS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -o "$WORK/runner-image-release.json" "https://api.github.com/repos/actions/runner-images/releases/tags/$(jq -rn --arg t "$IMAGE_TAG" '$t|@uri')"
+          jq -e --arg t "$IMAGE_TAG" '.tag_name==$t and .draft==false' "$WORK/runner-image-release.json"
+          SBOM_URL="$(jq -er '[.assets[]|select(.name=="sbom.ubuntu-24.04.json.zip")]|if length==1 then .[0].browser_download_url else error end' "$WORK/runner-image-release.json")"
+          SBOM_DIGEST="$(jq -r '[.assets[]|select(.name=="sbom.ubuntu-24.04.json.zip")][0].digest // ""' "$WORK/runner-image-release.json")"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/runner-sbom.zip" "$SBOM_URL"
+          sha256sum "$WORK/runner-sbom.zip"
+          if [[ "$SBOM_DIGEST" == sha256:* ]]; then echo "${SBOM_DIGEST#sha256:}  $WORK/runner-sbom.zip" | sha256sum -c -; else echo "RUNNER_SBOM_API_DIGEST=ABSENT"; fi
+          unzip -Z1 "$WORK/runner-sbom.zip" | tee "$WORK/runner-sbom-members.txt"
+          mkdir -p "$WORK/runner-sbom" && unzip -q "$WORK/runner-sbom.zip" -d "$WORK/runner-sbom"
+          python3 - "$WORK/runner-sbom" <<'PY'
+          import json,os,sys
+          wanted={"ca-certificates","coreutils","gpgv","apt","openssl","golang-go","python3","jq"}
+          def walk(x):
+              if isinstance(x,dict):
+                  name=str(x.get("name",x.get("Name",""))).lower()
+                  version=str(x.get("versionInfo",x.get("version",x.get("VersionInfo",""))))
+                  purl=""
+                  for ref in x.get("externalRefs",[]) if isinstance(x.get("externalRefs",[]),list) else []:
+                      if isinstance(ref,dict) and (ref.get("referenceType")=="purl" or ref.get("type")=="purl"): purl=str(ref.get("referenceLocator",ref.get("url","")))
+                  if name in wanted or any(k in purl.lower() for k in wanted): print("RUNNER_SBOM_COMPONENT="+json.dumps({"name":name,"version":version,"purl":purl},sort_keys=True))
+                  for v in x.values(): walk(v)
+              elif isinstance(x,list):
+                  for v in x: walk(v)
+          found=0
+          for root,_,files in os.walk(sys.argv[1]):
+              for file in files:
+                  if file.endswith(".json"):
+                      found+=1
+                      with open(os.path.join(root,file),encoding="utf-8") as f: walk(json.load(f))
+          if not found: raise SystemExit("runner SBOM contains no JSON payload")
+          print("RUNNER_SBOM_JSON_FILES="+str(found))
+          PY
+          echo "RUNNER_IMAGE_PROVENANCE=IMAGE_VERSION_TAG_AND_SBOM_FROM_OFFICIAL_RELEASE; PER_VM_ATTESTATION=NOT_AVAILABLE"
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          cp /etc/apt/sources.list.d/ubuntu.sources "$WORK/sources/ubuntu.sources"
+          apt-get -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" -o "Dir::Cache=$WORK/cache" -o "APT::Get::List-Cleanup=0" update | tee "$WORK/ubuntu-apt-update.txt"
+          apt-get -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" -o "Dir::Cache=$WORK/cache" -s upgrade | tee "$WORK/upgrade-simulation.txt"
+          command -v ubuntu-security-status && ubuntu-security-status | tee "$WORK/ubuntu-security-status.txt" || echo "UBUNTU_SECURITY_STATUS=TOOL_UNAVAILABLE"
+          echo "ENV_GATE=PASS_WITH_LIMITATIONS (provider labels; per-VM attestation unavailable)"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate GitHub CLI package using signed APT metadata
+        id: pkg
+        if: steps.env.outputs.ok == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          mkdir -p "$WORK/sources" "$WORK/extract"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/gh-keyring.gpg" https://cli.github.com/packages/githubcli-archive-keyring.gpg
+          echo "$GH_KEYRING_SHA256  $WORK/gh-keyring.gpg" | sha256sum -c -
+          FPRS="$(gpg --batch --show-keys --with-colons "$WORK/gh-keyring.gpg" | awk -F: '$1=="fpr"{print toupper($10)}' | paste -sd ',')"
+          echo "KEY_FINGERPRINTS=$FPRS"
+          grep -Fq "$GH_KEY_FINGERPRINT" <<< "$FPRS"
+          if grep -Fq "2C6106201985B60E6C7AC87323F3D4EA75716059" <<< "$FPRS"; then echo "GH_OLD_KEY_PRESENT=YES (not accepted for current package metadata)"; else echo "GH_OLD_KEY_PRESENT=NO"; fi
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          cp /etc/apt/sources.list.d/ubuntu.sources "$WORK/sources/ubuntu.sources"
+          printf 'deb [arch=amd64 signed-by=%s] https://cli.github.com/packages stable main\n' "$WORK/gh-keyring.gpg" > "$WORK/sources/gh-cli.list"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/gh-InRelease" https://cli.github.com/packages/dists/stable/InRelease
+          gpgv --status-fd=1 --keyring "$WORK/gh-keyring.gpg" "$WORK/gh-InRelease" 2>&1 | tee "$WORK/gh-gpgv.txt"
+          SIGNER_FPR="$(awk '$2=="VALIDSIG"{if(NF>=12) print $12; else print $3}' "$WORK/gh-gpgv.txt")"
+          [[ "$SIGNER_FPR" == "$GH_KEY_FINGERPRINT" ]]
+          sed '/^-----BEGIN PGP SIGNATURE-----/,$d' "$WORK/gh-InRelease" > "$WORK/gh-InRelease.clear"
+          grep -Fx 'Origin: GitHub CLI' "$WORK/gh-InRelease.clear"
+          grep -Fx 'Suite: stable' "$WORK/gh-InRelease.clear"
+          grep -Fx 'Codename: stable' "$WORK/gh-InRelease.clear"
+          python3 - "$WORK/gh-InRelease.clear" <<'PY'
+          import datetime,re,sys
+          text=open(sys.argv[1],encoding="utf-8").read()
+          fields={m.group(1):m.group(2) for m in re.finditer(r"^(Date|Valid-Until): (.+)$",text,re.M)}
+          assert "Date" in fields and "Valid-Until" in fields, "missing signed freshness fields"
+          now=datetime.datetime.now(datetime.timezone.utc)
+          date=datetime.datetime.strptime(fields["Date"],"%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
+          until=datetime.datetime.strptime(fields["Valid-Until"],"%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=datetime.timezone.utc)
+          assert date <= now + datetime.timedelta(minutes=5) and now <= until, "stale or future-dated metadata"
+          print("GH_INRELEASE_FRESHNESS=PASS", "DATE="+fields["Date"], "VALID_UNTIL="+fields["Valid-Until"])
+          PY
+          curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/gh-Packages.gz" https://cli.github.com/packages/dists/stable/main/binary-amd64/Packages.gz
+          python3 - "$WORK/gh-InRelease.clear" "$WORK/gh-Packages.gz" "$WORK" <<'PY'
+          import gzip,re,sys,hashlib,os
+          release,packages,out=sys.argv[1:]
+          text=open(release,encoding="utf-8").read()
+          m=re.search(r"^SHA256:\s*\n((?:[ \t]+[0-9a-fA-F]{64}[ \t]+[0-9]+[ \t]+[^\n]+\n?)+)",text,re.M)
+          assert m,"signed Release has no SHA256 index table"
+          rows=[line.split() for line in m.group(1).splitlines() if line.strip()]
+          row=next((r for r in rows if r[-1]=="main/binary-amd64/Packages.gz"),None)
+          assert row,"signed Release does not list the amd64 Packages.gz index"
+          raw=open(packages,"rb").read(); digest=hashlib.sha256(raw).hexdigest()
+          assert digest.lower()==row[0].lower() and len(raw)==int(row[1]),"Packages index does not match signed Release SHA256/size"
+          text=gzip.decompress(raw).decode("utf-8")
+          records=[]
+          for block in text.split("\n\n"):
+              d={}
+              for line in block.splitlines():
+                  if line and not line[0].isspace() and ": " in line:
+                      k,v=line.split(": ",1); d[k]=v
+              if d.get("Package")=="gh" and d.get("Version")=="2.108.0" and d.get("Architecture")=="amd64": records.append(d)
+          assert len(records)==1,"exact gh package record not unique in authenticated Packages index"
+          d=records[0]
+          for k in ("Filename","SHA256","Size","Depends"): assert k in d,"missing package index field: "+k
+          open(os.path.join(out,"gh-package-index-record.txt"),"w").write("\n".join(k+": "+d[k] for k in ("Package","Version","Architecture","Filename","SHA256","Size","Depends"))+"\n")
+          print("GH_PACKAGES_INDEX_SHA256="+digest,"SIZE="+str(len(raw)),"INRELEASE_MATCH=PASS")
+          print("GH_PACKAGE_INDEX_RECORD="+" ".join(k+"="+d[k] for k in ("Package","Version","Architecture","SHA256","Size")))
+          PY
+          apt-get -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" -o "Dir::Cache=$WORK/cache" -o "APT::Get::List-Cleanup=0" update | tee "$WORK/apt-update.txt"
+          find "$WORK/lists" -type f -print0 | sort -z | xargs -0 sha256sum | tee "$WORK/apt-index-hashes.txt"
+          apt-cache -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" policy gh | tee "$WORK/gh-apt-policy.txt"
+          cd "$WORK"
+          apt-get -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" -o "Dir::Cache=$WORK/cache" download "gh:amd64=$GH_VERSION"
+          DEB="$WORK/gh_"$GH_VERSION"_amd64.deb"
+          echo "$GH_DEB_SHA256  $DEB" | sha256sum -c -
+          INDEX_SHA256="$(awk -F': ' '$1=="SHA256"{print $2}' "$WORK/gh-package-index-record.txt")"
+          [[ "$INDEX_SHA256" == "$GH_DEB_SHA256" ]]
+          [[ "$(dpkg-deb -f "$DEB" Package)" == gh && "$(dpkg-deb -f "$DEB" Version)" == "$GH_VERSION" && "$(dpkg-deb -f "$DEB" Architecture)" == amd64 ]]
+          dpkg-deb -f "$DEB" Package Version Architecture Depends | tee "$WORK/gh-package.txt"
+          apt-get -s -o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$WORK/sources" -o "Dir::State::lists=$WORK/lists" -o "Dir::Cache=$WORK/cache" install "$DEB" | tee "$WORK/gh-dependency-simulation.txt"
+          curl --proto '=https' --tlsv1.2 -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -o "$WORK/gh-release.json" https://api.github.com/repos/cli/cli/releases/tags/v2.108.0
+          jq -e --arg d "sha256:$GH_DEB_SHA256" --arg n "gh_2.108.0_linux_amd64.deb" '.immutable == true and ([.assets[]|select(.name==$n and .digest==$d)]|length==1)' "$WORK/gh-release.json"
+          echo "GH_APT_SIGNATURE=PASS; PACKAGE_SHA256=PASS; RELEASE_CROSSCHECK=PASS"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Execute only the authenticated GitHub CLI verifier
+        id: gh
+        if: steps.pkg.outputs.ok == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+          GH_NO_UPDATE_NOTIFIER: "1"
+          GH_PAGER: cat
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-config"
+          mkdir -p "$GH_CONFIG_DIR"
+          DEB="$WORK/gh_"$GH_VERSION"_amd64.deb"
+          dpkg-deb --extract "$DEB" "$WORK/extract"
+          GH="$WORK/extract/usr/bin/gh"
+          sha256sum "$GH"; file "$GH"
+          go version -m "$GH" | tee "$WORK/gh-buildinfo.txt"
+          python3 - "$WORK/gh-buildinfo.txt" "$WORK/modules.json" <<'PY'
+          import json,re,sys
+          q=[]
+          for l in open(sys.argv[1],encoding="utf-8"):
+              m=re.match(r"\s*dep\s+(\S+)\s+(\S+)",l)
+              if m:q.append({"package":{"name":m[1],"ecosystem":"Go"},"version":m[2]})
+          json.dump({"queries":q},open(sys.argv[2],"w"))
+          print("GO_MODULES="+str(len(q)))
+          PY
+          curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/modules.json" https://api.osv.dev/v1/querybatch -o "$WORK/osv.json"
+          python3 - "$WORK/modules.json" "$WORK/osv.json" <<'PY'
+          import json,sys
+          q,r=(json.load(open(p)) for p in sys.argv[1:])
+          hits=[(p["package"]["name"],p["version"],v["id"]) for p,x in zip(q["queries"],r["results"]) for v in x.get("vulns",[])]
+          print("OSV_QUERIED="+str(len(q["queries"]))+" OSV_AFFECTED="+str(len(hits)))
+          for h in hits:print("OSV_ADVISORY="+" | ".join(h))
+          if hits:sys.exit(42)
+          PY
+          "$GH" version | tee "$WORK/gh-version.txt"
+          run() { name="$1"; shift; set +e; "$@" > "$WORK/$name.txt" 2>&1; rc=$?; set -e; cat "$WORK/$name.txt"; printf '%s_EXIT_CODE=%s\n' "$name" "$rc"; return "$rc"; }
+          run gh_release_verify "$GH" release verify "v$GH_VERSION" --repo cli/cli --format json
+          run gh_asset_verify "$GH" release verify-asset "v$GH_VERSION" "$DEB" --repo cli/cli --format json
+          run gh_pkg_attestation "$GH" attestation verify "$DEB" --repo cli/cli --signer-repo cli/cli --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json
+          run gh_tuf_root "$GH" attestation trusted-root --verify-only
+          "$GH" attestation trusted-root > "$WORK/trusted-root.jsonl"
+          sha256sum "$WORK/trusted-root.jsonl"
+          echo "TUF_VERIFIED_USING=GH_EMBEDDED_INITIAL_ROOTS; HISTORICAL_ROOT_1_TO_10_CROSSCHECK=NOT_REPEATED"
+          "$GH" version | grep -Fq "gh version $GH_VERSION"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "GH_EXECUTION=FROM_APT_AUTHENTICATED_TEMP_EXTRACTION; NO_SYSTEM_INSTALL"
+
+      - name: Verify Cosign release and build provenance
+        id: cosign
+        if: steps.gh.outputs.ok == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+          GH_NO_UPDATE_NOTIFIER: "1"
+          GH_PAGER: cat
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-config"
+          GH="$WORK/extract/usr/bin/gh"
+          D="$WORK/cosign"
+          mkdir -p "$D"
+          "$GH" release verify v3.1.6 --repo sigstore/cosign --format json
+          "$GH" release download v3.1.6 --repo sigstore/cosign --dir "$D" --pattern cosign-linux-amd64 --pattern cosign-linux-amd64-kms.sigstore.json --pattern cosign-linux-amd64.sigstore.json --pattern release-cosign.pub
+          echo "$COSIGN_LINUX_SHA256  $D/cosign-linux-amd64" | sha256sum -c -
+          echo "$COSIGN_KMS_BUNDLE_SHA256  $D/cosign-linux-amd64-kms.sigstore.json" | sha256sum -c -
+          echo "$COSIGN_KEYLESS_BUNDLE_SHA256  $D/cosign-linux-amd64.sigstore.json" | sha256sum -c -
+          echo "$COSIGN_RELEASE_KEY_SHA256  $D/release-cosign.pub" | sha256sum -c -
+          sha256sum "$D"/*
+          "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64" --repo sigstore/cosign --format json
+          "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64-kms.sigstore.json" --repo sigstore/cosign --format json
+          "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64.sigstore.json" --repo sigstore/cosign --format json
+          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-repo sigstore/cosign --signer-workflow sigstore/cosign/.github/workflows/release.yml --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-build-attestation.json"
+          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-repo sigstore/cosign --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-attestation.json"
+          go version -m "$D/cosign-linux-amd64" | tee "$WORK/cosign-buildinfo.txt"
+          python3 - "$WORK/cosign-buildinfo.txt" "$WORK/cosign-modules.json" <<'PY'
+          import json,re,sys
+          q=[]
+          for l in open(sys.argv[1],encoding="utf-8"):
+              m=re.match(r"\s*dep\s+(\S+)\s+(\S+)",l)
+              if m:q.append({"package":{"name":m[1],"ecosystem":"Go"},"version":m[2]})
+          json.dump({"queries":q},open(sys.argv[2],"w"))
+          print("COSIGN_GO_MODULES="+str(len(q)))
+          PY
+          curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/cosign-modules.json" https://api.osv.dev/v1/querybatch -o "$WORK/cosign-osv.json"
+          python3 - "$WORK/cosign-modules.json" "$WORK/cosign-osv.json" <<'PY'
+          import json,sys
+          q,r=(json.load(open(p)) for p in sys.argv[1:])
+          hits=[(p["package"]["name"],p["version"],v["id"]) for p,x in zip(q["queries"],r["results"]) for v in x.get("vulns",[])]
+          print("COSIGN_OSV_QUERIED="+str(len(q["queries"]))+" COSIGN_OSV_AFFECTED="+str(len(hits)))
+          for h in hits:print("COSIGN_OSV_ADVISORY="+" | ".join(h))
+          if hits:sys.exit(42)
+          PY
+          echo "cosign=true" >> "$GITHUB_OUTPUT"
+
+      - name: OpenSSL KMS signature verification
+        if: steps.cosign.outputs.cosign == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          D="$WORK/cosign"
+          curl --proto '=https' --tlsv1.2 -fsSLo "$D/artifact.pub" https://tuf-repo-cdn.sigstore.dev/targets/artifact.pub
+          jq -r '.messageSignature.signature' "$D/cosign-linux-amd64-kms.sigstore.json" | base64 --decode > "$D/kms.sig"
+          openssl dgst -sha256 -verify "$D/artifact.pub" -signature "$D/kms.sig" "$D/cosign-linux-amd64" | tee "$WORK/openssl-kms.txt"
+          sha256sum "$D/artifact.pub"
+          echo "KMS_SIGNATURE_RESULT=CRYPTOGRAPHIC_CHECK_ONLY"
+          echo "ARTIFACT_PUB_TUF_TARGET_BINDING=NOT_AUTHENTICATED; TRUST_ACCEPTANCE=BLOCKED"
+
+      - name: Final limitations
+        if: always()
+        shell: bash
+        run: |
+          echo "Only public artifact and runner metadata were accessed."
+          echo "No system package installation; Cosign executable not run; no Docker or test execution."
+          echo "OpenSSL KMS success is not trusted until artifact.pub TUF target binding is authenticated."
+          echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
