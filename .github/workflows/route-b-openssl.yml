@@ -101,17 +101,40 @@ jobs:
             age_days="$(( (now_epoch - snapshot_epoch) / 86400 ))"
             (( age_days >= 0 && age_days <= 45 )) || { echo "SNAPSHOT_FALLBACK=BLOCKED_AGE_DAYS:$age_days"; return 1; }
             mkdir -p "$W/snapshot-sources" "$W/snapshot-lists/partial" "$W/snapshot-cache/archives/partial"
-            awk -v snap="$SNAPSHOT_ID" '
-              BEGIN { RS=""; ORS="\n\n" }
-              {
-                security=($0 ~ /Suites:[[:space:]]*noble-security([[:space:]]|$)/)
-                uri=security ? "https://security.ubuntu.com/ubuntu" : "https://archive.ubuntu.com/ubuntu"
-                gsub(/URIs:[^\n]*/, "URIs: " uri)
-                gsub(/Snapshot:[^\n]*/, "")
-                sub(/Suites:[^\n]*/, "&\nSnapshot: " snap)
-                print
-              }
-            ' "$W/sources/ubuntu.sources" > "$W/snapshot-sources/ubuntu.sources"
+            python3 - "$W/sources/ubuntu.sources" "$W/snapshot-sources/ubuntu.sources" "$SNAPSHOT_ID" <<'PY'
+          import sys
+          source, destination, snapshot = sys.argv[1:]
+          blocks = [b for b in open(source, encoding="utf-8").read().strip().split("\n\n") if b.strip()]
+          assert len(blocks) == 2, "unexpected Ubuntu Deb822 source stanza count"
+          output = []
+          suite_sets = []
+          for block in blocks:
+              lines = block.splitlines()
+              suites = next((line.split(":", 1)[1].split() for line in lines if line.startswith("Suites:")), [])
+              assert suites, "source stanza missing Suites"
+              suite_sets.append(tuple(suites))
+              uri = "https://security.ubuntu.com/ubuntu" if "noble-security" in suites else "https://archive.ubuntu.com/ubuntu"
+              rewritten = []
+              inserted_uri = False
+              for line in lines:
+                  if line.startswith(("URIs:", "Snapshot:")):
+                      continue
+                  if line.startswith("Types:") and not inserted_uri:
+                      rewritten.append(line)
+                      rewritten.append("URIs: " + uri)
+                      inserted_uri = True
+                  elif line.startswith("Suites:"):
+                      rewritten.append(line)
+                      rewritten.append("Snapshot: " + snapshot)
+                  else:
+                      rewritten.append(line)
+              assert inserted_uri and any(line == "Snapshot: " + snapshot for line in rewritten), "failed to construct snapshot source stanza"
+              output.append("\n".join(rewritten))
+          assert set(suite_sets) == {("noble", "noble-updates"), ("noble-security",)}, "unexpected Ubuntu suites"
+          rendered = "\n\n".join(output) + "\n"
+          assert "mirror+file:" not in rendered and "noble-backports" not in rendered
+          open(destination, "w", encoding="utf-8").write(rendered)
+          PY
             if grep -Eq '^Suites:.*noble-backports' "$W/snapshot-sources/ubuntu.sources"; then echo 'SNAPSHOT_SOURCES_BACKPORTS=FAIL'; return 1; fi
             grep -Fq 'URIs: https://archive.ubuntu.com/ubuntu' "$W/snapshot-sources/ubuntu.sources"
             grep -Fq 'URIs: https://security.ubuntu.com/ubuntu' "$W/snapshot-sources/ubuntu.sources"
