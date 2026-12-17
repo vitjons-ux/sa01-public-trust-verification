@@ -1,0 +1,118 @@
+name: Route B OpenSSL provenance evidence
+
+on:
+  push:
+    branches: [sa01/route-b-validation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  openssl-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout pinned source without credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authenticate Ubuntu packages and compare installed OpenSSL files
+        id: evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/openssl-evidence"
+          mkdir -p "$W/lists/partial" "$W/cache/archives/partial" "$W/sources" "$W/evidence" "$W/extract"
+          E="$W/evidence"
+          echo "evidence_dir=$E" >> "$GITHUB_OUTPUT"
+          . /etc/os-release
+          test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 && test "$(dpkg --print-architecture)" = amd64
+          printf 'OS=%s VERSION=%s ARCH=%s IMAGEOS=%s IMAGEVERSION=%s\n' "$ID" "$VERSION_ID" "$(dpkg --print-architecture)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee "$E/runner.txt"
+          gpgv --version | head -n 1 | tee -a "$E/runner.txt"
+          cp /etc/apt/sources.list.d/ubuntu.sources "$W/sources/ubuntu.sources"
+          apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" -o "Dir::Cache=$W/cache" -o APT::Get::List-Cleanup=0 update | tee "$E/apt-update.txt"
+          INREL="$W/lists/archive.ubuntu.com_ubuntu_dists_noble_InRelease"
+          SECINREL="$W/lists/security.ubuntu.com_ubuntu_dists_noble-security_InRelease"
+          find "$W/lists" -maxdepth 1 -type f -name '*InRelease' -print -exec sha256sum {} \; | tee "$E/inrelease-files.txt"
+          KEY=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -s "$KEY"
+          gpg --batch --show-keys --with-colons "$KEY" | awk -F: '$1=="fpr"{print toupper($10)}' | sort -u > "$E/archive-key-fingerprints.txt"
+          grep -Fxq F6ECB3762474EDA9D21B7022871920D1991BC93C "$E/archive-key-fingerprints.txt"
+          echo 'UBUNTU_ARCHIVE_KEY_IDENTITY=FINGERPRINT_MATCH_TO_PUBLISHED_2018_ARCHIVE_KEY'
+          echo 'UBUNTU_ARCHIVE_KEY_AUTHORITY=LIMITED_TO_PINNED_PUBLIC_FINGERPRINT; INDEPENDENT_ROOT_NOT_ESTABLISHED'
+          for f in "$W"/lists/*InRelease; do
+            [ -f "$f" ] || continue
+            gpgv --status-fd=1 --keyring "$KEY" "$f" 2>&1 | tee -a "$E/inrelease-signatures.txt"
+          done
+          grep -Fq '[GNUPG:] GOODSIG' "$E/inrelease-signatures.txt"
+          grep -Fq '[GNUPG:] VALIDSIG F6ECB3762474EDA9D21B7022871920D1991BC93C' "$E/inrelease-signatures.txt"
+          echo 'INRELEASE_SIGNATURE=PASS_FOR_PINNED_ARCHIVE_FINGERPRINT'
+          for f in "$W"/lists/*InRelease; do
+            [ -f "$f" ] || continue
+            python3 - "$f" <<'PY'
+          from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+          import re,sys
+          data=open(sys.argv[1],encoding="utf-8").read()
+          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Date|Valid-Until):\s*(.+)$",data,re.M)}
+          now=datetime.now(timezone.utc); date=parsedate_to_datetime(fields["Date"])
+          assert date <= now + timedelta(minutes=5), "future-dated InRelease"
+          until=fields.get("Valid-Until")
+          if until: assert now <= parsedate_to_datetime(until), "expired InRelease"
+          else: assert now-date <= timedelta(hours=24), "missing Valid-Until and metadata exceeds 24-hour window"
+          print("INRELEASE_FRESHNESS=PASS_WITH_LIMITATIONS", "VALID_UNTIL="+(until or "ABSENT"))
+          PY
+          done
+          SSL_PATH="$(ldconfig -p | awk '$1=="libssl.so.3"{print $NF;exit}')"
+          test -n "$SSL_PATH"
+          LIBSSL_PACKAGE="$(dpkg-query -S "$(readlink -f "$SSL_PATH")" | head -n 1 | cut -d: -f1)"
+          for pkg in openssl "$LIBSSL_PACKAGE"; do
+            dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' "$pkg" | tee -a "$E/installed-packages.tsv"
+            version="$(dpkg-query -W -f='${Version}' "$pkg")"
+            arch="$(dpkg-query -W -f='${Architecture}' "$pkg")"
+            (cd "$W" && apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" -o "Dir::Cache=$W/cache" download "$pkg=$version")
+            deb="$(find "$W" -maxdepth 1 -name "${pkg}_*.deb" -print -quit)"
+            test -s "$deb"
+            expected="$(apt-cache -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" show "$pkg=$version" | awk -F': ' '/^SHA256:/{print $2;exit}')"
+            actual="$(sha256sum "$deb" | awk '{print $1}')"
+            test -n "$expected" && test "$actual" = "$expected"
+            test "$(dpkg-deb -f "$deb" Package)" = "$pkg"
+            test "$(dpkg-deb -f "$deb" Version)" = "$version"
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+            dpkg-deb -x "$deb" "$W/extract"
+            printf '%s\t%s\t%s\t%s\n' "$pkg" "$version" "$arch" "$actual" | tee -a "$E/packages.tsv"
+            echo "$actual  $deb" | sha256sum -c -
+          done
+          OPENSSL_BIN="$(readlink -f "$(command -v openssl)")"
+          OPENSSL_PACKAGE_BIN="$W/extract/usr/bin/openssl"
+          test -s "$OPENSSL_PACKAGE_BIN"
+          installed_hash="$(sha256sum "$OPENSSL_BIN" | awk '{print $1}')"
+          package_hash="$(sha256sum "$OPENSSL_PACKAGE_BIN" | awk '{print $1}')"
+          printf 'INSTALLED_OPENSSL=%s\nINSTALLED_SHA256=%s\nPACKAGE_OPENSSL_SHA256=%s\n' "$OPENSSL_BIN" "$installed_hash" "$package_hash" | tee "$E/executable.txt"
+          if [ "$installed_hash" = "$package_hash" ]; then echo 'OPENSSL_EXECUTABLE_MATCH=PASS'; else echo 'OPENSSL_EXECUTABLE_MATCH=FAIL'; exit 1; fi
+          for lib in libssl.so.3 libcrypto.so.3; do
+            installed="$(ldconfig -p | awk -v n="$lib" '$1==n{print $NF;exit}')"
+            candidate="$(find "$W/extract" -name "$lib" -type f -print -quit)"
+            if [ -n "$installed" ] && [ -n "$candidate" ]; then
+              ih="$(sha256sum "$(readlink -f "$installed")" | awk '{print $1}')"
+              ph="$(sha256sum "$candidate" | awk '{print $1}')"
+              printf '%s\t%s\t%s\n' "$lib" "$ih" "$ph" | tee -a "$E/libraries.tsv"
+              [ "$ih" = "$ph" ] || echo "RUNTIME_LIBRARY_MISMATCH=$lib"
+            else
+              echo "RUNTIME_LIBRARY=NOT_FOUND:$lib" | tee -a "$E/runtime-limitations.txt"
+            fi
+          done
+          echo 'OPENSSL_VERIFIER_TRUST=BLOCKED_PENDING_INDEPENDENT_ARCHIVE_ROOT_AND_ADVISORY_CLEARANCE'
+          echo 'KMS_MATHEMATICAL_VERIFICATION=NOT_RUN'
+          echo 'COSIGN_EXECUTION=NOT_RUN'
+          (cd "$E" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          sha256sum "$E/SHA256SUMS" | tee "$W/evidence-manifest.sha256"
+      - name: Upload filtered OpenSSL evidence
+        if: always() && steps.evidence.outputs.evidence_dir != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: openssl-trust-evidence-${{ github.run_id }}
+          path: ${{ steps.evidence.outputs.evidence_dir }}
+          if-no-files-found: warn
+          retention-days: 14
