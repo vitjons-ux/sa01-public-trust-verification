@@ -101,8 +101,23 @@ jobs:
             age_days="$(( (now_epoch - snapshot_epoch) / 86400 ))"
             (( age_days >= 0 && age_days <= 45 )) || { echo "SNAPSHOT_FALLBACK=BLOCKED_AGE_DAYS:$age_days"; return 1; }
             mkdir -p "$W/snapshot-sources" "$W/snapshot-lists/partial" "$W/snapshot-cache/archives/partial"
-            awk -v snap="$SNAPSHOT_ID" '/^Suites:/ {print; print "Snapshot: " snap; next} {print}' "$W/sources/ubuntu.sources" > "$W/snapshot-sources/ubuntu.sources"
+            awk -v snap="$SNAPSHOT_ID" '
+              BEGIN { RS=""; ORS="\n\n" }
+              {
+                security=($0 ~ /Suites:[[:space:]]*noble-security([[:space:]]|$)/)
+                uri=security ? "https://security.ubuntu.com/ubuntu" : "https://archive.ubuntu.com/ubuntu"
+                gsub(/URIs:[^\n]*/, "URIs: " uri)
+                gsub(/Snapshot:[^\n]*/, "")
+                sub(/Suites:[^\n]*/, "&\nSnapshot: " snap)
+                print
+              }
+            ' "$W/sources/ubuntu.sources" > "$W/snapshot-sources/ubuntu.sources"
             if grep -Eq '^Suites:.*noble-backports' "$W/snapshot-sources/ubuntu.sources"; then echo 'SNAPSHOT_SOURCES_BACKPORTS=FAIL'; return 1; fi
+            grep -Fq 'URIs: https://archive.ubuntu.com/ubuntu' "$W/snapshot-sources/ubuntu.sources"
+            grep -Fq 'URIs: https://security.ubuntu.com/ubuntu' "$W/snapshot-sources/ubuntu.sources"
+            grep -Fq "Snapshot: $SNAPSHOT_ID" "$W/snapshot-sources/ubuntu.sources"
+            ! grep -Fq 'mirror+file:' "$W/snapshot-sources/ubuntu.sources"
+            cp "$W/snapshot-sources/ubuntu.sources" "$E/snapshot-sources.txt"
             apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/snapshot-sources" -o "Dir::State::lists=$W/snapshot-lists" -o "Dir::Cache=$W/snapshot-cache" -o APT::Get::List-Cleanup=0 update 2>&1 | tee "$E/snapshot-apt-update.txt"
             find "$W/snapshot-lists" -maxdepth 1 -type f -name '*InRelease' -print -exec sha256sum {} \; | tee "$E/snapshot-inrelease-files.txt"
             test "$(find "$W/snapshot-lists" -maxdepth 1 -type f -name '*InRelease' | wc -l)" -eq 3
