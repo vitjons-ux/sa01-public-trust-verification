@@ -41,6 +41,7 @@ jobs:
           INREL="$W/lists/archive.ubuntu.com_ubuntu_dists_noble_InRelease"
           SECINREL="$W/lists/security.ubuntu.com_ubuntu_dists_noble-security_InRelease"
           find "$W/lists" -maxdepth 1 -type f -name '*InRelease' -print -exec sha256sum {} \; | tee "$E/inrelease-files.txt"
+          test "$(find "$W/lists" -maxdepth 1 -type f -name '*InRelease' | wc -l)" -eq 3
           KEY=/usr/share/keyrings/ubuntu-archive-keyring.gpg
           test -s "$KEY"
           gpg --batch --show-keys --with-colons "$KEY" | awk -F: '$1=="fpr"{print toupper($10)}' | sort -u > "$E/archive-key-fingerprints.txt"
@@ -81,14 +82,64 @@ jobs:
           SSL_PATH="$(ldconfig -p | awk '$1=="libssl.so.3"{print $NF;exit}')"
           test -n "$SSL_PATH"
           LIBSSL_PACKAGE="$(dpkg-query -S "$(readlink -f "$SSL_PATH")" | head -n 1 | cut -d: -f1)"
+          PKG_SOURCES="$W/sources"
+          PKG_LISTS="$W/lists"
+          PKG_CACHE="$W/cache"
+          package_index_show() {
+            apt-cache -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$PKG_SOURCES" -o "Dir::State::lists=$PKG_LISTS" -o "Dir::Cache=$PKG_CACHE" show "$1"
+          }
+          enable_runner_date_snapshot() {
+            local image_date snapshot_epoch now_epoch age_days
+            image_date="${ImageVersion%%.*}"
+            [[ "$image_date" =~ ^[0-9]{8}$ ]] || { echo 'SNAPSHOT_FALLBACK=BLOCKED_INVALID_RUNNER_IMAGE_DATE'; return 1; }
+            SNAPSHOT_ID="${image_date}T235959Z"
+            snapshot_epoch="$(date -u -d "${image_date} 23:59:59" +%s)"
+            now_epoch="$(date -u +%s)"
+            age_days="$(( (now_epoch - snapshot_epoch) / 86400 ))"
+            (( age_days >= 0 && age_days <= 45 )) || { echo "SNAPSHOT_FALLBACK=BLOCKED_AGE_DAYS:$age_days"; return 1; }
+            mkdir -p "$W/snapshot-sources" "$W/snapshot-lists/partial" "$W/snapshot-cache/archives/partial"
+            awk -v snap="$SNAPSHOT_ID" '/^Suites:/ {print; print "Snapshot: " snap; next} {print}' "$W/sources/ubuntu.sources" > "$W/snapshot-sources/ubuntu.sources"
+            if grep -Eq '^Suites:.*noble-backports' "$W/snapshot-sources/ubuntu.sources"; then echo 'SNAPSHOT_SOURCES_BACKPORTS=FAIL'; return 1; fi
+            apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/snapshot-sources" -o "Dir::State::lists=$W/snapshot-lists" -o "Dir::Cache=$W/snapshot-cache" -o APT::Get::List-Cleanup=0 update 2>&1 | tee "$E/snapshot-apt-update.txt"
+            find "$W/snapshot-lists" -maxdepth 1 -type f -name '*InRelease' -print -exec sha256sum {} \; | tee "$E/snapshot-inrelease-files.txt"
+            test "$(find "$W/snapshot-lists" -maxdepth 1 -type f -name '*InRelease' | wc -l)" -eq 3
+            for f in "$W"/snapshot-lists/*InRelease; do
+              [ -f "$f" ] || continue
+              gpgv --status-fd=1 --keyring "$KEY" "$f" 2>&1 | tee -a "$E/snapshot-inrelease-signatures.txt"
+              python3 - "$f" "$SNAPSHOT_ID" <<'PY'
+          from datetime import datetime,timezone
+          from email.utils import parsedate_to_datetime
+          import os,re,sys
+          data=open(sys.argv[1],encoding="utf-8").read()
+          fields={m.group(1):m.group(2).strip() for m in re.finditer(r"^(Date|Suite|Codename):\s*(.+)$",data,re.M)}
+          name=os.path.basename(sys.argv[1])
+          expected=next((suite for suite in ("noble-security","noble-updates","noble") if name.endswith("_dists_"+suite+"_InRelease")),None)
+          assert expected is not None and fields.get("Suite")==expected and fields.get("Codename")=="noble", "snapshot Release identity mismatch"
+          snap=datetime.strptime(sys.argv[2],"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+          date=parsedate_to_datetime(fields["Date"])
+          assert date <= snap, "snapshot Release date is later than selected snapshot"
+          print("SNAPSHOT_RELEASE=AUTHENTICATED_BY_PINNED_UBUNTU_ARCHIVE_KEY", "SUITE="+expected, "DATE="+fields["Date"])
+          PY
+            done
+            grep -Fq '[GNUPG:] GOODSIG' "$E/snapshot-inrelease-signatures.txt"
+            grep -Fq '[GNUPG:] VALIDSIG F6ECB3762474EDA9D21B7022871920D1991BC93C' "$E/snapshot-inrelease-signatures.txt"
+            PKG_SOURCES="$W/snapshot-sources"
+            PKG_LISTS="$W/snapshot-lists"
+            PKG_CACHE="$W/snapshot-cache"
+            echo "SNAPSHOT_FALLBACK=ENABLED SNAPSHOT_ID=$SNAPSHOT_ID AGE_DAYS=$age_days"
+          }
           for pkg in openssl "$LIBSSL_PACKAGE"; do
             dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' "$pkg" | tee -a "$E/installed-packages.tsv"
             version="$(dpkg-query -W -f='${Version}' "$pkg")"
             arch="$(dpkg-query -W -f='${Architecture}' "$pkg")"
-            (cd "$W" && apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" -o "Dir::Cache=$W/cache" download "$pkg=$version")
+            if ! package_index_show "$pkg=$version" | grep -q '^SHA256:'; then
+              if [ "$PKG_LISTS" != "$W/snapshot-lists" ]; then enable_runner_date_snapshot; fi
+              package_index_show "$pkg=$version" | grep -q '^SHA256:' || { echo "PACKAGE_VERSION_NOT_IN_AUTHENTICATED_INDEX=$pkg:$version"; exit 1; }
+            fi
+            (cd "$W" && apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$PKG_SOURCES" -o "Dir::State::lists=$PKG_LISTS" -o "Dir::Cache=$PKG_CACHE" download "$pkg=$version")
             deb="$(find "$W" -maxdepth 1 -name "${pkg}_*.deb" -print -quit)"
             test -s "$deb"
-            expected="$(apt-cache -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$W/sources" -o "Dir::State::lists=$W/lists" show "$pkg=$version" | awk -F': ' '/^SHA256:/{print $2;exit}')"
+            expected="$(package_index_show "$pkg=$version" | awk -F': ' '/^SHA256:/{print $2;exit}')"
             actual="$(sha256sum "$deb" | awk '{print $1}')"
             test -n "$expected" && test "$actual" = "$expected"
             test "$(dpkg-deb -f "$deb" Package)" = "$pkg"
