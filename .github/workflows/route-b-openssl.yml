@@ -105,7 +105,8 @@ jobs:
           import sys
           source, destination, snapshot = sys.argv[1:]
           blocks = [b for b in open(source, encoding="utf-8").read().strip().split("\n\n") if b.strip()]
-          assert len(blocks) == 2, "unexpected Ubuntu Deb822 source stanza count"
+          blocks = [b for b in blocks if any(line.startswith(("Types:", "Suites:")) for line in b.splitlines())]
+          assert len(blocks) == 2, "unexpected active Ubuntu Deb822 source stanza count"
           output = []
           suite_sets = []
           for block in blocks:
