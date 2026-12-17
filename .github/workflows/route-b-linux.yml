@@ -410,8 +410,20 @@ jobs:
           KEYRING_SHA="$(sha256sum "$KEYRING" | awk '{print $1}')"
           echo "DEBIAN_ARCHIVE_KEYRING_SHA256=$KEYRING_SHA"
           gpg --batch --show-keys --with-colons "$KEYRING" | awk -F: '$1=="fpr" {print toupper($10)}' | sort -u | tee "$WORK/debian-key-fingerprints.txt"
-          grep -Fxq "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR" "$WORK/debian-key-fingerprints.txt"
-          echo 'DEBIAN_ARCHIVE_KEY_AUTHORITY=ANCHORED_BY_UBUNTU_AUTHENTICATED_PACKAGE_AND_OFFICIAL_DEBIAN_FINGERPRINT'
+          if grep -Fxq "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR" "$WORK/debian-key-fingerprints.txt"; then
+            echo 'DEBIAN_ARCHIVE_KEY_SOURCE=UBUNTU_AUTHENTICATED_KEYRING_PACKAGE'
+          else
+            echo 'UBUNTU_KEYRING_CONTAINS_CURRENT_DEBIAN_ARCHIVE_KEY=NO; USING_OFFICIAL_ANNOUNCEMENT_PIN_FOR_METADATA_CHECK'
+            curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/archive-key-13.asc" https://ftp-master.debian.org/keys/archive-key-13.asc
+            echo '6f1d277429dd7ffedcc6f8688a7ad9a458859b1139ffa026d1eeaadcbffb0da7  '$WORK/archive-key-13.asc | sha256sum -c -
+            gpg --batch --dearmor --output "$WORK/debian-key13.gpg" "$WORK/archive-key-13.asc"
+            KEYRING="$WORK/debian-key13.gpg"
+            gpg --batch --show-keys --with-colons "$KEYRING" | awk -F: '$1=="fpr" {print toupper($10)}' | sort -u | tee "$WORK/debian-key13-fingerprints.txt"
+            grep -Fxq "$EXPECTED_DEBIAN_ARCHIVE_PRIMARY_FPR" "$WORK/debian-key13-fingerprints.txt"
+            echo 'DEBIAN_ARCHIVE_KEY_SOURCE=OFFICIAL_DEBIAN_ANNOUNCED_SHA256_PIN'
+          fi
+          echo 'DEBIAN_ARCHIVE_KEY_FINGERPRINT_MATCH=PASS_WITH_LIMITATIONS'
+          echo 'DEBIAN_ARCHIVE_KEY_INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED'
 
           curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/forky-InRelease" https://deb.debian.org/debian/dists/forky/InRelease
           gpgv --status-fd=1 --keyring "$KEYRING" "$WORK/forky-InRelease" 2>&1 | tee "$WORK/forky-gpgv.txt"

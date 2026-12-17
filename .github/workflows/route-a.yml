@@ -58,8 +58,11 @@ jobs:
           }
 
           Write-Host 'REQUIRED_BUILD_GATE=PASS'
+          if ($env:ImageOS -notmatch '^win25(-vs2026)?$') {
+              throw 'UNEXPECTED_WINDOWS_2025_IMAGE_FAMILY'
+          }
           $tagVersion = $env:ImageVersion -replace '\.1$',''
-          $imageTag = "win25/$tagVersion"
+          $imageTag = "$env:ImageOS/$tagVersion"
           $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2025-Readme.md'
           $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2025-Readme.md"
           Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
