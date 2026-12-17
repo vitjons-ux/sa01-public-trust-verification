@@ -3,7 +3,8 @@ import lzma
 import unittest
 
 from scripts.route_b_controls import GateBlocked, final_status, kms_status, parse_osv_batch, security_status
-from scripts.openssl_trust_bridge import EvidenceBlocked, cleartext_body, package_stanzas, release_sha256_entries, select_package
+from scripts.openssl_trust_bridge import (EvidenceBlocked, cleartext_body, package_stanzas,
+                                          release_sha256_entries, select_package, validate_gpgv_status)
 
 
 def payload(n=1):
@@ -135,6 +136,36 @@ class RouteBControls(unittest.TestCase):
                   "Filename": "pool/main/o/openssl/openssl.deb", "SHA256": "a" * 64}
         with self.assertRaises(EvidenceBlocked):
             select_package([record, dict(record)], "openssl", "3.0.13-0ubuntu3.18", "amd64")
+
+    def test_pinned_gpgv_signatures_pass(self):
+        fprs = ("A" * 40, "B" * 40)
+        output = f"[GNUPG:] VALIDSIG {'C' * 40} 2026-01-01 1 0 4 0 1 8 01 {fprs[0]}\n[GNUPG:] VALIDSIG {fprs[1]} 2026-01-01 1 0 4 0 22 8 01 {fprs[1]}\n"
+        result = validate_gpgv_status(output, 0, fprs)
+        self.assertEqual(result["valid_pinned_signatures"], 2)
+        self.assertEqual(result["ignored_unknown_signatures"], 0)
+
+    def test_unknown_additional_gpgv_signature_is_limited_not_trusted(self):
+        fprs = ("A" * 40, "B" * 40)
+        output = (f"[GNUPG:] ERRSIG 6ED0E7B82643E131 1 8 01 1795252580 9 4CB50190207B4758A3F73A796ED0E7B82643E131\n"
+                  "[GNUPG:] NO_PUBKEY 6ED0E7B82643E131\n"
+                  f"[GNUPG:] VALIDSIG {'C' * 40} 2026-01-01 1 0 4 0 1 8 01 {fprs[0]}\n"
+                  f"[GNUPG:] VALIDSIG {fprs[1]} 2026-01-01 1 0 4 0 22 8 01 {fprs[1]}\n")
+        result = validate_gpgv_status(output, 2, fprs)
+        self.assertEqual(result["ignored_unknown_signatures"], 1)
+
+    def test_missing_pinned_gpgv_signature_blocks(self):
+        fpr = "A" * 40
+        output = f"[GNUPG:] VALIDSIG {'C' * 40} 2026-01-01 1 0 4 0 1 8 01 {fpr}\n"
+        with self.assertRaises(EvidenceBlocked):
+            validate_gpgv_status(output, 0, (fpr, "B" * 40))
+
+    def test_bad_gpgv_signature_blocks_even_with_pinned_signatures(self):
+        fprs = ("A" * 40, "B" * 40)
+        output = (f"[GNUPG:] VALIDSIG {'C' * 40} 2026-01-01 1 0 4 0 1 8 01 {fprs[0]}\n"
+                  f"[GNUPG:] VALIDSIG {fprs[1]} 2026-01-01 1 0 4 0 22 8 01 {fprs[1]}\n"
+                  f"[GNUPG:] BADSIG {'D' * 16} Invalid signature\n")
+        with self.assertRaises(EvidenceBlocked):
+            validate_gpgv_status(output, 1, fprs)
 
 
 if __name__ == "__main__":

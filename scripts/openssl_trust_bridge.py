@@ -128,15 +128,46 @@ def run_checked(args: list[str], log: Path, *, env: dict[str, str] | None = None
     return output
 
 
+def validate_gpgv_status(output: str, returncode: int, expected_fingerprints: tuple[str, ...]) -> dict[str, int]:
+    """Require every pinned signer to be valid; tolerate only unrelated unknown signatures."""
+    statuses = [line.split() for line in output.splitlines() if line.startswith("[GNUPG:] ")]
+    fatal_tags = {"BADSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_SIG", "NODATA", "BADARMOR", "KEYREVOKED"}
+    if any(len(parts) > 1 and parts[1] in fatal_tags for parts in statuses):
+        raise EvidenceBlocked("gpgv reported a bad, expired, revoked, or malformed signature")
+
+    valid_primaries = {
+        parts[-1].upper()
+        for parts in statuses
+        if len(parts) >= 3 and parts[1] == "VALIDSIG" and re.fullmatch(r"[0-9A-Fa-f]{40,64}", parts[-1])
+    }
+    missing = {parts[2].upper() for parts in statuses if len(parts) >= 3 and parts[1] == "NO_PUBKEY"}
+    errored = {parts[2].upper() for parts in statuses if len(parts) >= 3 and parts[1] == "ERRSIG"}
+    if errored != missing:
+        raise EvidenceBlocked("gpgv reported an unverifiable signature beyond an unknown-key signature")
+    if returncode not in ({0} if not missing else {2}):
+        raise EvidenceBlocked(f"gpgv returned unexpected exit code {returncode}")
+    absent = set(expected_fingerprints) - valid_primaries
+    if absent:
+        raise EvidenceBlocked("expected signing fingerprints lack valid signatures: " + ",".join(sorted(absent)))
+    return {"gpgv_exit_code": returncode, "valid_pinned_signatures": len(expected_fingerprints),
+            "ignored_unknown_signatures": len(missing)}
+
+
 def verify_release(url: str, keyring: Path, expected_fingerprints: tuple[str, ...],
                    evidence: Path, label: str, expected_suite: str, expected_codename: str,
                    max_age_hours: int | None = 24) -> tuple[bytes, str]:
     data = fetch(url, evidence / f"{label}-InRelease")
-    output = run_checked(["gpgv", "--status-fd=1", "--keyring", str(keyring), str(evidence / f"{label}-InRelease")],
-                         evidence / f"{label}-gpgv.txt")
-    for fpr in expected_fingerprints:
-        if fpr not in output:
-            raise EvidenceBlocked(f"expected signing fingerprint absent for {label}: {fpr}")
+    proc = subprocess.run(["gpgv", "--status-fd=1", "--keyring", str(keyring), str(evidence / f"{label}-InRelease")],
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    output = proc.stdout
+    (evidence / f"{label}-gpgv.txt").write_text(output, encoding="utf-8")
+    try:
+        evaluation = validate_gpgv_status(output, proc.returncode, expected_fingerprints)
+    except EvidenceBlocked as exc:
+        raise EvidenceBlocked(f"{label}: {exc}") from exc
+    (evidence / f"{label}-gpgv-evaluation.txt").write_text(
+        "\n".join(f"{key.upper()}={value}" for key, value in evaluation.items()) + "\nPINNED_SIGNATURES_VALID=TRUE\n",
+        encoding="utf-8")
     body = cleartext_body(data)
     values = {m.group(1): m.group(2).strip() for m in re.finditer(r"^(Date|Valid-Until|Suite|Codename):\s*(.+)$", body, re.M)}
     if values.get("Suite") != expected_suite or values.get("Codename") != expected_codename:
