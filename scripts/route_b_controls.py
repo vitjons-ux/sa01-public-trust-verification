@@ -20,6 +20,10 @@ def parse_osv_batch(request_body, response_body, http_status=200):
     if not isinstance(response, dict) or not isinstance(response.get("results"), list):
         raise GateBlocked("OSV_RESPONSE_SCHEMA_INVALID")
     queries, results = query["queries"], response["results"]
+    if not queries:
+        raise GateBlocked("OSV_EMPTY_INVENTORY")
+    if response.get("next_page_token"):
+        raise GateBlocked("OSV_PAGINATION_INCOMPLETE")
     if len(queries) != len(results):
         raise GateBlocked("OSV_CARDINALITY_MISMATCH")
     findings = []
@@ -30,6 +34,9 @@ def parse_osv_batch(request_body, response_body, http_status=200):
         name, version = package.get("name"), package.get("version", item.get("version"))
         if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
             raise GateBlocked(f"OSV_QUERY_IDENTITY_INVALID:{index}")
+        ecosystem = package.get("ecosystem")
+        if not isinstance(ecosystem, str) or ecosystem != "Go":
+            raise GateBlocked(f"OSV_ECOSYSTEM_INVALID:{index}")
         if not isinstance(result, dict):
             raise GateBlocked(f"OSV_RESULT_INVALID:{index}")
         if result.get("query_error"):
@@ -57,7 +64,8 @@ def kms_status(verifier_trusted, signature_valid, key_authority_established):
 
 
 def final_status(required_controls):
-    if not isinstance(required_controls, dict) or not required_controls:
+    mandatory = {"gh", "kms", "tuf", "dependencies"}
+    if not isinstance(required_controls, dict) or set(required_controls) != mandatory:
         return "BLOCKED", 1
     states = set(required_controls.values())
     if "FAIL" in states:
@@ -70,6 +78,15 @@ def final_status(required_controls):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--kms":
+        result = kms_status(sys.argv[2] == "trusted", sys.argv[3] == "valid", sys.argv[4] == "authorized")
+        for key, value in result.items():
+            print("KMS_" + key.upper() + "=" + value)
+        raise SystemExit(0 if result["mathematical"] == "PASS" else 1)
+    if len(sys.argv) == 3 and sys.argv[1] == "--final":
+        state, code = final_status(json.loads(sys.argv[2]))
+        print("FINAL_STATUS=" + state)
+        raise SystemExit(code)
     try:
         findings = parse_osv_batch(open(sys.argv[1], encoding="utf-8").read(), open(sys.argv[2], encoding="utf-8").read())
         print(f"OSV_QUERIED_RESPONSE_VALID=YES OSV_FINDINGS={len(findings)}")

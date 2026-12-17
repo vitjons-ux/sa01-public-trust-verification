@@ -300,9 +300,23 @@ jobs:
           print("COSIGN_GO_MODULES="+str(len(q)))
           PY
           curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/cosign-modules.json" https://api.osv.dev/v1/querybatch -o "$WORK/cosign-osv.json"
-          python3 scripts/route_b_controls.py "$WORK/cosign-modules.json" "$WORK/cosign-osv.json"
           echo "slsa_status=$slsa_status" >> "$GITHUB_OUTPUT"
           echo "tuf_key_binding=NOT_AUTHENTICATED" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 scripts/route_b_controls.py "$WORK/cosign-modules.json" "$WORK/cosign-osv.json"
+          osv_rc=$?
+          set -e
+          if [[ "$osv_rc" == 42 ]]; then
+            echo "dependency_security=BLOCKED" >> "$GITHUB_OUTPUT"
+            echo "DEPENDENCY_SECURITY=BLOCKED"
+            exit 42
+          elif [[ "$osv_rc" != 0 ]]; then
+            echo "dependency_security=FAIL" >> "$GITHUB_OUTPUT"
+            echo "DEPENDENCY_SECURITY=FAIL"
+            exit "$osv_rc"
+          fi
+          echo "dependency_security=PASS" >> "$GITHUB_OUTPUT"
+          echo "DEPENDENCY_SECURITY=PASS"
           echo "cosign=true" >> "$GITHUB_OUTPUT"
 
       - name: OpenSSL KMS signature verification
@@ -316,10 +330,31 @@ jobs:
           test -s "$D/cosign-linux-amd64" && test -s "$D/cosign-linux-amd64-kms.sigstore.json"
           echo "$COSIGN_LINUX_SHA256  $D/cosign-linux-amd64" | sha256sum -c -
           echo "$COSIGN_KMS_BUNDLE_SHA256  $D/cosign-linux-amd64-kms.sigstore.json" | sha256sum -c -
+          OPENSSL_BIN="$(readlink -f "$(command -v openssl)")"
+          OPENSSL_SHA256="$(sha256sum "$OPENSSL_BIN" | awk '{print $1}')"
+          OPENSSL_PACKAGE="$(dpkg-query -S "$OPENSSL_BIN" | head -n 1 | cut -d: -f1)"
+          OPENSSL_PACKAGE_VERSION="$(dpkg-query -W -f='${Version}' "$OPENSSL_PACKAGE")"
+          openssl version -a | tee "$WORK/openssl-version.txt"
+          echo "OPENSSL_PATH=$OPENSSL_BIN"
+          echo "OPENSSL_SHA256=$OPENSSL_SHA256"
+          echo "OPENSSL_PACKAGE=$OPENSSL_PACKAGE"
+          echo "OPENSSL_PACKAGE_VERSION=$OPENSSL_PACKAGE_VERSION"
+          echo "OPENSSL_VERIFIER_PROVENANCE=UBUNTU_RUNNER_IMAGE_INVENTORY_ONLY"
+          if [[ "$OPENSSL_BIN" != /usr/bin/openssl || -z "$OPENSSL_PACKAGE_VERSION" || ! "$OPENSSL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "OPENSSL_VERIFIER_TRUST=NOT_ESTABLISHED"
+            python3 scripts/route_b_controls.py --kms false false false || true
+            echo "result=NOT_RUN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "OPENSSL_VERIFIER_TRUST=NOT_ESTABLISHED; SIGNED_PACKAGE_PROVENANCE_AND_ADVISORY_CLEARANCE_NOT_PINNED"
+          python3 scripts/route_b_controls.py --kms false false false || true
+          echo "result=NOT_RUN" >> "$GITHUB_OUTPUT"
+          exit 0
           curl --proto '=https' --tlsv1.2 -fsSLo "$D/artifact.pub" https://tuf-repo-cdn.sigstore.dev/targets/artifact.pub
           jq -r '.messageSignature.signature' "$D/cosign-linux-amd64-kms.sigstore.json" | base64 --decode > "$D/kms.sig"
           openssl dgst -sha256 -verify "$D/artifact.pub" -signature "$D/kms.sig" "$D/cosign-linux-amd64" | tee "$WORK/openssl-kms.txt"
           sha256sum "$D/artifact.pub"
+          python3 scripts/route_b_controls.py --kms trusted valid false | tee "$WORK/kms-status.txt"
           echo "KMS_SIGNATURE_RESULT=CRYPTOGRAPHIC_CHECK_ONLY"
           echo "ARTIFACT_PUB_TUF_TARGET_BINDING=NOT_AUTHENTICATED; TRUST_ACCEPTANCE=BLOCKED"
           echo "result=CRYPTOGRAPHICALLY_VALID" >> "$GITHUB_OUTPUT"
@@ -338,22 +373,13 @@ jobs:
           echo "COSIGN_EXECUTION=NOT_RUN"
           echo "COSIGN_KEY_AUTHORITY=NOT_ESTABLISHED"
           echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
-          if [[ "${{ steps.gh.outputs.ok || 'false' }}" != "true" ]]; then
-            echo "WORKFLOW_ACCEPTANCE=FAIL; REQUIRED_GH_VERIFICATION_FAILED"
-            exit 1
-          elif [[ "${{ steps.kms.outputs.result || 'NOT_RUN' }}" != "CRYPTOGRAPHICALLY_VALID" ]]; then
-            echo "WORKFLOW_ACCEPTANCE=BLOCKED; KMS_MATHEMATICAL_CHECK_NOT_PASSED"
-            exit 1
-          elif [[ "${{ steps.cosign.outputs.tuf_key_binding || 'NOT_AUTHENTICATED' }}" != "AUTHENTICATED" ]]; then
-            echo "WORKFLOW_ACCEPTANCE=BLOCKED; TUF_KEY_AUTHORITY_NOT_ESTABLISHED"
-            exit 1
-          elif [[ "${{ steps.cosign.outputs.dependency_security || 'BLOCKED' }}" != "PASS" ]]; then
-            echo "WORKFLOW_ACCEPTANCE=BLOCKED; DEPENDENCY_SECURITY_NOT_CLEARED"
-            exit 1
-          else
-            echo "WORKFLOW_ACCEPTANCE=PASS_WITH_LIMITATIONS"
-            exit 0
-          fi
+          controls='{"gh":"${{ steps.gh.outputs.ok == 'true' && 'PASS' || 'NOT_RUN' }}","kms":"${{ steps.kms.outputs.result || 'NOT_RUN' }}","tuf":"${{ steps.cosign.outputs.tuf_key_binding == 'AUTHENTICATED' && 'PASS' || 'NOT_ESTABLISHED' }}","dependencies":"${{ steps.cosign.outputs.dependency_security || 'NOT_RUN' }}"}'
+          set +e
+          python3 scripts/route_b_controls.py --final "$controls"
+          final_rc=$?
+          set -e
+          echo "WORKFLOW_EXIT_CODE=$final_rc"
+          exit "$final_rc"
 
   debian-cosign-evidence:
     if: github.event.inputs.workstream != 'linux'
@@ -361,6 +387,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      - name: Checkout pinned validation source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Authenticate Debian archive and inspect Cosign package without execution
         shell: bash
         env:
