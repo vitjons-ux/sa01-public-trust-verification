@@ -88,6 +88,9 @@ jobs:
           package_index_show() {
             apt-cache -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$PKG_SOURCES" -o "Dir::State::lists=$PKG_LISTS" -o "Dir::Cache=$PKG_CACHE" show "$1"
           }
+          package_version_in_archive_index() {
+            apt-cache -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$PKG_SOURCES" -o "Dir::State::lists=$PKG_LISTS" -o "Dir::Cache=$PKG_CACHE" madison "$1" | tee -a "$E/package-index-versions.txt" | awk -F'|' -v wanted="$2" '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2==wanted) found=1} END {exit !found}'
+          }
           enable_runner_date_snapshot() {
             local image_date snapshot_epoch now_epoch age_days
             image_date="${ImageVersion%%.*}"
@@ -132,9 +135,9 @@ jobs:
             dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' "$pkg" | tee -a "$E/installed-packages.tsv"
             version="$(dpkg-query -W -f='${Version}' "$pkg")"
             arch="$(dpkg-query -W -f='${Architecture}' "$pkg")"
-            if ! package_index_show "$pkg=$version" | grep -q '^SHA256:'; then
+            if ! package_version_in_archive_index "$pkg" "$version"; then
               if [ "$PKG_LISTS" != "$W/snapshot-lists" ]; then enable_runner_date_snapshot; fi
-              package_index_show "$pkg=$version" | grep -q '^SHA256:' || { echo "PACKAGE_VERSION_NOT_IN_AUTHENTICATED_INDEX=$pkg:$version"; exit 1; }
+              package_version_in_archive_index "$pkg" "$version" || { echo "PACKAGE_VERSION_NOT_IN_AUTHENTICATED_INDEX=$pkg:$version"; exit 1; }
             fi
             (cd "$W" && apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$PKG_SOURCES" -o "Dir::State::lists=$PKG_LISTS" -o "Dir::Cache=$PKG_CACHE" download "$pkg=$version")
             deb="$(find "$W" -maxdepth 1 -name "${pkg}_*.deb" -print -quit)"
