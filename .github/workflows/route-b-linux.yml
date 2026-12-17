@@ -265,7 +265,7 @@ jobs:
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64" --repo sigstore/cosign --format json
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64-kms.sigstore.json" --repo sigstore/cosign --format json
           "$GH" release verify-asset v3.1.6 "$D/cosign-linux-amd64.sigstore.json" --repo sigstore/cosign --format json
-          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-repo sigstore/cosign --signer-workflow sigstore/cosign/.github/workflows/release.yml --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-build-attestation.json"
+          "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-workflow sigstore/cosign/.github/workflows/release.yml --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-build-attestation.json"
           "$GH" attestation verify "$D/cosign-linux-amd64" --repo sigstore/cosign --signer-repo sigstore/cosign --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json | tee "$WORK/cosign-attestation.json"
           go version -m "$D/cosign-linux-amd64" | tee "$WORK/cosign-buildinfo.txt"
           python3 - "$WORK/cosign-buildinfo.txt" "$WORK/cosign-modules.json" <<'PY'
