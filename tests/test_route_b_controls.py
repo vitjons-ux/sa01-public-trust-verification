@@ -75,6 +75,10 @@ class RouteBControls(unittest.TestCase):
         q = payload(); q["queries"][0]["package"]["ecosystem"] = "Unknown"
         with self.assertRaises(GateBlocked): parse_osv_batch(q, {"results": [{}]})
 
+    def test_duplicate_ecosystem_name_version_blocks(self):
+        q = payload(2); q["queries"][1]["package"]["name"] = q["queries"][0]["package"]["name"]
+        with self.assertRaises(GateBlocked): parse_osv_batch(q, {"results": [{}, {}]})
+
     def test_missing_final_status_blocks(self):
         self.assertEqual(final_status({"gh": "PASS", "kms": "PASS", "tuf": "PASS"}), ("BLOCKED", 1))
 

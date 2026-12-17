@@ -27,6 +27,7 @@ def parse_osv_batch(request_body, response_body, http_status=200):
     if len(queries) != len(results):
         raise GateBlocked("OSV_CARDINALITY_MISMATCH")
     findings = []
+    identities = set()
     for index, (item, result) in enumerate(zip(queries, results)):
         if not isinstance(item, dict) or not isinstance(item.get("package"), dict):
             raise GateBlocked(f"OSV_QUERY_INVALID:{index}")
@@ -37,6 +38,10 @@ def parse_osv_batch(request_body, response_body, http_status=200):
         ecosystem = package.get("ecosystem")
         if not isinstance(ecosystem, str) or ecosystem != "Go":
             raise GateBlocked(f"OSV_ECOSYSTEM_INVALID:{index}")
+        identity = (ecosystem, name, version)
+        if identity in identities:
+            raise GateBlocked(f"OSV_DUPLICATE_PACKAGE_VERSION:{index}")
+        identities.add(identity)
         if not isinstance(result, dict):
             raise GateBlocked(f"OSV_RESULT_INVALID:{index}")
         if result.get("query_error"):
