@@ -1,0 +1,28 @@
+name: Route B control validation
+
+on:
+  push:
+    branches: [sa01/route-b-validation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  route-b-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pinned source without credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate shared Route B controls
+        run: python3 -m unittest -v tests.test_route_b_controls
+      - name: Assert Cosign is never invoked by validation
+        run: |
+          if grep -R -nE '(^|[[:space:]])cosign([[:space:]]|$)' tests scripts; then
+            echo 'COSIGN_EXECUTION_GUARD=FAIL'
+            exit 1
+          fi
+          echo 'COSIGN_EXECUTION_GUARD=PASS'

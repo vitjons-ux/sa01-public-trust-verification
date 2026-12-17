@@ -37,6 +37,10 @@ jobs:
       COSIGN_KEYLESS_BUNDLE_SHA256: "018f5d1e338d5f360a805fa55d8a18a90243ea8f766f01d21ba0d154c99f7fc6"
       COSIGN_RELEASE_KEY_SHA256: "f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126"
     steps:
+      - name: Checkout pinned validation source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Environment identity and fail-closed gate
         id: env
         env:
@@ -229,14 +233,7 @@ jobs:
           print("GO_MODULES="+str(len(q)))
           PY
           curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/modules.json" https://api.osv.dev/v1/querybatch -o "$WORK/osv.json"
-          python3 - "$WORK/modules.json" "$WORK/osv.json" <<'PY'
-          import json,sys
-          q,r=(json.load(open(p)) for p in sys.argv[1:])
-          hits=[(p["package"]["name"],p["version"],v["id"]) for p,x in zip(q["queries"],r["results"]) for v in x.get("vulns",[])]
-          print("OSV_QUERIED="+str(len(q["queries"]))+" OSV_AFFECTED="+str(len(hits)))
-          for h in hits:print("OSV_ADVISORY="+" | ".join(h))
-          if hits:sys.exit(42)
-          PY
+          python3 scripts/route_b_controls.py "$WORK/modules.json" "$WORK/osv.json"
           "$GH" version | tee "$WORK/gh-version.txt"
           run() { name="$1"; shift; set +e; "$@" > "$WORK/$name.txt" 2>&1; rc=$?; set -e; cat "$WORK/$name.txt"; printf '%s_EXIT_CODE=%s\n' "$name" "$rc"; return "$rc"; }
           run gh_release_verify "$GH" release verify "v$GH_VERSION" --repo cli/cli --format json
@@ -303,26 +300,22 @@ jobs:
           print("COSIGN_GO_MODULES="+str(len(q)))
           PY
           curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/cosign-modules.json" https://api.osv.dev/v1/querybatch -o "$WORK/cosign-osv.json"
-          python3 - "$WORK/cosign-modules.json" "$WORK/cosign-osv.json" <<'PY'
-          import json,sys
-          q,r=(json.load(open(p)) for p in sys.argv[1:])
-          hits=[(p["package"]["name"],p["version"],v["id"]) for p,x in zip(q["queries"],r["results"]) for v in x.get("vulns",[])]
-          print("COSIGN_OSV_QUERIED="+str(len(q["queries"]))+" COSIGN_OSV_AFFECTED="+str(len(hits)))
-          for h in hits:print("COSIGN_OSV_ADVISORY="+" | ".join(h))
-          if hits:sys.exit(42)
-          PY
+          python3 scripts/route_b_controls.py "$WORK/cosign-modules.json" "$WORK/cosign-osv.json"
           echo "slsa_status=$slsa_status" >> "$GITHUB_OUTPUT"
           echo "tuf_key_binding=NOT_AUTHENTICATED" >> "$GITHUB_OUTPUT"
           echo "cosign=true" >> "$GITHUB_OUTPUT"
 
       - name: OpenSSL KMS signature verification
         id: kms
-        if: steps.cosign.outputs.cosign == 'true'
+        if: always() && steps.gh.outputs.ok == 'true'
         shell: bash
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/sa01"
           D="$WORK/cosign"
+          test -s "$D/cosign-linux-amd64" && test -s "$D/cosign-linux-amd64-kms.sigstore.json"
+          echo "$COSIGN_LINUX_SHA256  $D/cosign-linux-amd64" | sha256sum -c -
+          echo "$COSIGN_KMS_BUNDLE_SHA256  $D/cosign-linux-amd64-kms.sigstore.json" | sha256sum -c -
           curl --proto '=https' --tlsv1.2 -fsSLo "$D/artifact.pub" https://tuf-repo-cdn.sigstore.dev/targets/artifact.pub
           jq -r '.messageSignature.signature' "$D/cosign-linux-amd64-kms.sigstore.json" | base64 --decode > "$D/kms.sig"
           openssl dgst -sha256 -verify "$D/artifact.pub" -signature "$D/kms.sig" "$D/cosign-linux-amd64" | tee "$WORK/openssl-kms.txt"
@@ -342,9 +335,25 @@ jobs:
           echo "COSIGN_TUF_ARTIFACT_KEY_BINDING=${{ steps.cosign.outputs.tuf_key_binding || 'NOT_VERIFIED' }}"
           echo "COSIGN_KMS_SIGNATURE=${{ steps.kms.outputs.result || 'NOT_RUN' }}"
           echo "INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED"
-          echo "FINAL_ACCEPTANCE=BLOCKED"
+          echo "COSIGN_EXECUTION=NOT_RUN"
+          echo "COSIGN_KEY_AUTHORITY=NOT_ESTABLISHED"
           echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
-          exit 1
+          if [[ "${{ steps.gh.outputs.ok || 'false' }}" != "true" ]]; then
+            echo "WORKFLOW_ACCEPTANCE=FAIL; REQUIRED_GH_VERIFICATION_FAILED"
+            exit 1
+          elif [[ "${{ steps.kms.outputs.result || 'NOT_RUN' }}" != "CRYPTOGRAPHICALLY_VALID" ]]; then
+            echo "WORKFLOW_ACCEPTANCE=BLOCKED; KMS_MATHEMATICAL_CHECK_NOT_PASSED"
+            exit 1
+          elif [[ "${{ steps.cosign.outputs.tuf_key_binding || 'NOT_AUTHENTICATED' }}" != "AUTHENTICATED" ]]; then
+            echo "WORKFLOW_ACCEPTANCE=BLOCKED; TUF_KEY_AUTHORITY_NOT_ESTABLISHED"
+            exit 1
+          elif [[ "${{ steps.cosign.outputs.dependency_security || 'BLOCKED' }}" != "PASS" ]]; then
+            echo "WORKFLOW_ACCEPTANCE=BLOCKED; DEPENDENCY_SECURITY_NOT_CLEARED"
+            exit 1
+          else
+            echo "WORKFLOW_ACCEPTANCE=PASS_WITH_LIMITATIONS"
+            exit 0
+          fi
 
   debian-cosign-evidence:
     if: github.event.inputs.workstream != 'linux'
@@ -536,16 +545,7 @@ jobs:
           if not go_version: raise SystemExit("Go toolchain version unavailable; vulnerability gate cannot be completed")
           PY
           curl --proto '=https' --tlsv1.2 -fsS -H 'Content-Type: application/json' --data-binary @"$WORK/go-queries.json" https://api.osv.dev/v1/querybatch -o "$WORK/go-osv.json"
-          python3 - "$WORK/go-queries.json" "$WORK/go-osv.json" <<'PY'
-          import json,sys
-          q,r=(json.load(open(p)) for p in sys.argv[1:]); hits=[]
-          for p,x in zip(q["queries"],r["results"]):
-              for v in x.get("vulns",[]): hits.append((p["package"]["name"],p.get("version",""),v["id"]))
-          print("COSIGN_OSV_QUERIED="+str(len(q["queries"]))+" COSIGN_OSV_ADVISORIES="+str(len(hits)))
-          for h in hits: print("COSIGN_OSV_ADVISORY="+" | ".join(h))
-          if hits: print("COSIGN_DEPENDENCY_SECURITY=BLOCKED_PENDING_APPLICABILITY_AND_PATCH_REVIEW")
-          else: print("COSIGN_DEPENDENCY_SECURITY=NO_OSV_MATCH_IN_THIS_SNAPSHOT; NOT_A_GENERAL_SECURITY_CLEARANCE")
-          PY
+          python3 scripts/route_b_controls.py "$WORK/go-queries.json" "$WORK/go-osv.json"
 
           # Preserve Debian Security Tracker status as a distinct official data source.
           curl --proto '=https' --tlsv1.2 -fsSLo "$WORK/debian-tracker.html" https://security-tracker.debian.org/tracker/source-package/cosign
