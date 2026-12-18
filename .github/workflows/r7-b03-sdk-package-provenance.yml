@@ -1,0 +1,231 @@
+name: SA01 R7-B.03 Windows SDK package provenance recovery
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  r7-b03-sdk-package:
+    name: Acquire and inspect exact public NUPKG as data
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Download and statically inspect package
+        shell: pwsh
+        env:
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_SIGNTOOL_SHA256: 0d0189af3356554a462c2a60d0d59f6006b68d743f5c0cc93c530b083706f075
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $id = 'Microsoft.Windows.SDK.BuildTools'
+          $ver = '10.0.26100.9457'
+          $url = 'https://www.nuget.org/api/v2/package/Microsoft.Windows.SDK.BuildTools/10.0.26100.9457'
+          $root = Join-Path $env:RUNNER_TEMP 'r7-b03-sdk-package-evidence'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          $nupkg = Join-Path $root 'Microsoft.Windows.SDK.BuildTools.10.0.26100.9457.nupkg'
+          $toolFile = Join-Path $root 'extracted-x64-signtool.exe'
+          $signatureFile = Join-Path $root 'package.signature.p7s'
+          $workflowFile = Join-Path $root 'workflow-source.yml'
+          $result = [ordered]@{
+            scope='PUBLIC_NUGET_PACKAGE_ACQUISITION_AND_STATIC_ZIP_INSPECTION_ONLY'
+            collected_utc=[DateTime]::UtcNow.ToString('o')
+            repository=$env:REPOSITORY; workflow_ref=$env:WORKFLOW_REF
+            commit_sha=$env:COMMIT_SHA; run_id=$env:RUN_ID; run_attempt=$env:RUN_ATTEMPT
+            job_name='r7-b03-sdk-package'
+            historical_r7_b03='CONTROLLED NUPKG ACQUISITION; HISTORICAL AUTHORIZATION=NOT_AUTHORIZED'
+            separately_owner_authorized_candidate="$id/$ver"
+            source_page='https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools/10.0.26100.9457'
+            requested_url=$url; redirect_chain=@(); final_url=$null
+            package_bytes=$null; package_sha256=$null
+            zip_entry_count=$null; zip_uncompressed_bytes=$null
+            nuspec_id=$null; nuspec_version=$null; nuspec_dependency_count=$null; nuspec_dependencies=@()
+            signtool_entries=@(); signtool_x64_entry=$null; signtool_bytes=$null
+            signtool_sha256=$null; signtool_file_version=$null; signtool_product_version=$null; expected_signtool_sha256=$env:EXPECTED_SIGNTOOL_SHA256
+            signtool_hash_match=$null; package_signature_entry='NOT_INSPECTED'
+            package_signature_sha256=$null
+            package_signature_cryptographic_verification='NOT_RUN'
+            package_signature_acceptance='NOT_ESTABLISHED'
+            nuget_install_restore_execution='NOT_RUN'; package_execution='NOT_RUN'
+            signtool_or_candidate_verifier_execution='NOT_RUN'
+            cosign_or_kms_execution='NOT_RUN'
+            workflow_source_sha256=$null; status='IN_PROGRESS'
+            error_category=$null; error_message=$null
+          }
+          function Copy-ZipEntryBounded {
+            param($Entry,[string]$Destination,[long]$MaxBytes)
+            if([long]$Entry.Length -gt $MaxBytes){throw "ZIP member exceeds extraction cap: $($Entry.FullName)"}
+            $source=$Entry.Open()
+            try{
+              $target=[IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+              try{
+                $buffer=[byte[]]::new(65536);[long]$copied=0
+                while(($count=$source.Read($buffer,0,$buffer.Length)) -gt 0){
+                  $copied+=$count
+                  if($copied -gt $MaxBytes){throw "ZIP member streamed bytes exceed extraction cap: $($Entry.FullName)"}
+                  $target.Write($buffer,0,$count)
+                }
+                if($copied -ne [long]$Entry.Length){throw "ZIP member streamed length differs from its directory record: $($Entry.FullName)"}
+                return $copied
+              }finally{$target.Dispose()}
+            }finally{$source.Dispose()}
+          }
+          try {
+            $handler=[System.Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect=$false
+            $client=[System.Net.Http.HttpClient]::new($handler)
+            $chain=[System.Collections.Generic.List[object]]::new()
+            $current=[Uri]$url
+            $allowedHosts=@('www.nuget.org','globalcdn.nuget.org')
+            $response=$null
+            try{
+              for($hop=0;$hop -lt 6;$hop++){
+                if($current.Scheme -ne 'https' -or $current.Host -notin $allowedHosts){throw 'NuGet request host or scheme left allowlist.'}
+                $request=[System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get,$current)
+                try{$response=$client.SendAsync($request,[System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()}finally{$request.Dispose()}
+                $status=[int]$response.StatusCode
+                $location=$response.Headers.Location
+                $hopRecord=[pscustomobject]@{request_url=$current.AbsoluteUri;status=$status;location=$null;resolved_location=$null}
+                if($null -ne $location){$hopRecord.location=$location.ToString()}
+                $chain.Add($hopRecord)
+                $result.redirect_chain=@($chain)
+                if($status -in @(301,302,303,307,308)){
+                  if($null -eq $location){throw "NuGet redirect $status omitted Location."}
+                  $next=[Uri]::new($current,$location)
+                  if($next.Scheme -ne 'https' -or $next.Host -notin $allowedHosts){throw 'NuGet redirect target left the HTTPS host allowlist.'}
+                  $hopRecord.resolved_location=$next.AbsoluteUri
+                  $response.Dispose();$response=$null;$current=$next
+                  continue
+                }
+                if($status -ne 200){throw "NuGet final response was HTTP $status."}
+                break
+              }
+              if($null -eq $response -or [int]$response.StatusCode -ne 200){throw 'NuGet redirect limit exceeded.'}
+              if($current.Host -ne 'globalcdn.nuget.org'){throw 'Final package host was not the official NuGet CDN.'}
+              $result.final_url=$current.AbsoluteUri
+              $result.redirect_chain=@($chain)
+              $contentLength=$response.Content.Headers.ContentLength
+              if($null -ne $contentLength -and $contentLength -gt 50MB){throw 'NUPKG Content-Length exceeds the 50 MiB cap.'}
+              $inputStream=$response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+              try{
+                $outputStream=[IO.File]::Open($nupkg,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                try{
+                  $buffer=[byte[]]::new(65536);[long]$received=0
+                  while(($read=$inputStream.Read($buffer,0,$buffer.Length)) -gt 0){
+                    $received+=$read
+                    if($received -gt 50MB){throw 'NUPKG streaming size exceeds the 50 MiB cap.'}
+                    $outputStream.Write($buffer,0,$read)
+                  }
+                }finally{$outputStream.Dispose()}
+              }finally{$inputStream.Dispose()}
+            }finally{
+              if($null -ne $response){$response.Dispose()}
+              $client.Dispose();$handler.Dispose()
+            }
+            $result.package_bytes=(Get-Item -LiteralPath $nupkg).Length
+            $result.package_sha256=(Get-FileHash -LiteralPath $nupkg -Algorithm SHA256).Hash.ToLowerInvariant()
+            $wfUrl="https://raw.githubusercontent.com/$($env:REPOSITORY)/$($env:COMMIT_SHA)/.github/workflows/r7-b03-sdk-package-provenance.yml"
+            & curl.exe --fail --location --max-redirs 4 --proto '=https' --proto-redir '=https' --max-filesize 2097152 --output $workflowFile $wfUrl
+            if($LASTEXITCODE -ne 0){throw 'Pinned workflow source could not be retrieved.'}
+            $result.workflow_source_sha256=(Get-FileHash -LiteralPath $workflowFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            Add-Type -AssemblyName System.IO.Compression
+            $zip=[System.IO.Compression.ZipFile]::OpenRead($nupkg)
+            try{
+              $entries=@($zip.Entries)
+              if($entries.Count -gt 20000){throw 'ZIP entry count exceeds 20000.'}
+              $seen=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+              $tools=[System.Collections.Generic.List[object]]::new()
+              $nuspecEntries=[System.Collections.Generic.List[object]]::new()
+              $signature=$null
+              [long]$expanded=0
+              foreach($entry in $entries){
+                $name=$entry.FullName.Replace('\','/')
+                if([string]::IsNullOrWhiteSpace($name) -or $name.StartsWith('/') -or $name.Contains(':') -or $name.Contains([char]0)){throw 'ZIP absolute or invalid path rejected.'}
+                if($name.Split('/') | Where-Object {$_ -eq '.' -or $_ -eq '..'}){throw "ZIP traversal path rejected: $name"}
+                if(-not $seen.Add($name)){throw 'ZIP duplicate path rejected.'}
+                [long]$len=$entry.Length; [long]$compressed=$entry.CompressedLength
+                if($len -gt 128MB){throw "ZIP member exceeds 128 MiB cap: $name"}
+                $expanded+=$len
+                if($expanded -gt 1GB){throw 'ZIP expanded total exceeds 1 GiB cap.'}
+                if($len -gt 0 -and $compressed -eq 0){throw "ZIP compressed size invalid: $name"}
+                if($compressed -gt 0 -and ($len/$compressed) -gt 500){throw "ZIP compression ratio exceeds cap: $name"}
+                if(((($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000)){throw "ZIP symbolic link rejected: $name"}
+                if($name -match '(?i)(^|/)signtool\.exe$'){$tools.Add([pscustomobject]@{path=$name;bytes=$len})}
+                if($name -match '(?i)(^|/)[^/]+\.nuspec$'){$nuspecEntries.Add($entry)}
+                if($name -ieq '.signature.p7s'){$signature=$entry}
+              }
+              $result.zip_entry_count=$entries.Count; $result.zip_uncompressed_bytes=$expanded
+              $result.signtool_entries=@($tools)
+              if($nuspecEntries.Count -ne 1){throw "Expected one package nuspec; found $($nuspecEntries.Count)."}
+              if([long]$nuspecEntries[0].Length -gt 2MB){throw 'Nuspec exceeds the 2 MiB XML parsing cap.'}
+              $nuspecStream=$nuspecEntries[0].Open()
+              try{
+                $xmlSettings=[System.Xml.XmlReaderSettings]::new()
+                $xmlSettings.DtdProcessing=[System.Xml.DtdProcessing]::Prohibit
+                $xmlSettings.XmlResolver=$null
+                $xmlSettings.MaxCharactersInDocument=2097152
+                $xmlSettings.MaxCharactersFromEntities=0
+                $xmlReader=[System.Xml.XmlReader]::Create($nuspecStream,$xmlSettings)
+                try{$nuspec=[System.Xml.XmlDocument]::new();$nuspec.XmlResolver=$null;$nuspec.Load($xmlReader)}finally{$xmlReader.Dispose()}
+              }finally{$nuspecStream.Dispose()}
+              $idNode=$nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='id']")
+              $versionNode=$nuspec.SelectSingleNode("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='version']")
+              if($null -eq $idNode -or $null -eq $versionNode){throw 'Nuspec omitted package id or version.'}
+              $result.nuspec_id=[string]$idNode.InnerText
+              $result.nuspec_version=[string]$versionNode.InnerText
+              if($result.nuspec_id -ine $id -or $result.nuspec_version -cne $ver){throw 'Nuspec identity does not match the owner-authorized package.'}
+              $dependencyNodes=$nuspec.SelectNodes("/*[local-name()='package']/*[local-name()='metadata']/*[local-name()='dependencies']//*[local-name()='dependency']")
+              $result.nuspec_dependency_count=$dependencyNodes.Count
+              $result.nuspec_dependencies=@($dependencyNodes|ForEach-Object{[pscustomobject]@{id=$_.GetAttribute('id');version=$_.GetAttribute('version');targetFramework=$_.GetAttribute('targetFramework')}})
+              $result.zip_entry_count=$entries.Count; $result.zip_uncompressed_bytes=$expanded
+              $result.signtool_entries=@($tools)
+              if($null -eq $signature){$result.package_signature_entry='ABSENT'}
+              else{
+                $result.package_signature_entry='PRESENT_NOT_CRYPTOGRAPHICALLY_VERIFIED'
+                $result.package_signature_bytes=Copy-ZipEntryBounded $signature $signatureFile 4MB
+                $result.package_signature_sha256=(Get-FileHash -LiteralPath $signatureFile -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+              $x64=@($tools|Where-Object {$_.path -match '(?i)(^|/)x64/signtool\.exe$'})
+              if($x64.Count -ne 1){$result.signtool_x64_disposition="BLOCKED_EXPECTED_ONE_X64_ENTRY_FOUND_$($x64.Count)"}
+              else{
+                $entry=$zip.GetEntry($x64[0].path)
+                $result.signtool_bytes=Copy-ZipEntryBounded $entry $toolFile 64MB
+                $result.signtool_x64_entry=$x64[0].path
+                if($result.signtool_bytes -ne [long]$x64[0].bytes){throw 'Extracted file length differs from ZIP entry.'}
+                $result.signtool_sha256=(Get-FileHash -LiteralPath $toolFile -Algorithm SHA256).Hash.ToLowerInvariant()
+                $versionInfo=[System.Diagnostics.FileVersionInfo]::GetVersionInfo($toolFile)
+                $result.signtool_file_version=$versionInfo.FileVersion
+                $result.signtool_product_version=$versionInfo.ProductVersion
+                $result.signtool_hash_match=($result.signtool_sha256 -eq $result.expected_signtool_sha256)
+                $result.signtool_x64_disposition='EXTRACTED_AS_DATA_ONLY'
+              }
+            }finally{$zip.Dispose()}
+            $result.status='STATIC_EVIDENCE_CAPTURED'
+          }catch{
+            $result.status='BLOCKED'; $result.error_category=$_.Exception.GetType().FullName; $result.error_message=$_.Exception.Message
+          }
+          $json=Join-Path $root 'evidence.json'
+          $result|ConvertTo-Json -Depth 12|Set-Content -LiteralPath $json -Encoding utf8NoBOM
+          $manifestFile=Join-Path $root 'SHA256SUMS.txt'
+          $lines=foreach($file in (Get-ChildItem -LiteralPath $root -File -Recurse|Where-Object Name -ne 'SHA256SUMS.txt'|Sort-Object FullName)){
+            $rel=[IO.Path]::GetRelativePath($root,$file.FullName).Replace('\','/')
+            $hash=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $rel"
+          }
+          $lines|Set-Content -LiteralPath $manifestFile -Encoding utf8NoBOM
+          $manifestHash=(Get-FileHash -LiteralPath $manifestFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          @('# SA01 R7-B.03 SDK package static evidence','',"- Run: $($env:RUN_ID), attempt $($env:RUN_ATTEMPT); job: r7-b03-sdk-package","- Commit: $($env:COMMIT_SHA)","- Package: $id/$ver","- Package bytes: $($result.package_bytes)","- Package SHA-256: $($result.package_sha256)","- x64 SignTool path: $($result.signtool_x64_entry)","- x64 SignTool SHA-256: $($result.signtool_sha256)",
+            "- SignTool file/product version: $($result.signtool_file_version) / $($result.signtool_product_version)",
+            "- NuGet nuspec id/version/dependencies: $($result.nuspec_id) / $($result.nuspec_version) / $($result.nuspec_dependency_count)","- Expected hash match: $($result.signtool_hash_match)","- Package signature entry: $($result.package_signature_entry)",'- Package signature verification: NOT RUN',"- Workflow SHA-256: $($result.workflow_source_sha256)","- SHA256SUMS SHA-256: $manifestHash","- Status: $($result.status)",'- NuGet install/restore, package execution, SignTool, candidates, Cosign and KMS: NOT RUN')|Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
+          if($result.status -eq 'BLOCKED'){throw "Package evidence blocked: $($result.error_category)"}
+      - name: Upload package and static evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-r7-b03-sdk-package-${{ github.run_id }}
+          path: ${{ runner.temp }}/r7-b03-sdk-package-evidence/
+          if-no-files-found: warn
+          retention-days: 90
