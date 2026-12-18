@@ -199,6 +199,24 @@ def validate_gpgv_status(output: str, returncode: int, expected_fingerprints: tu
             "ignored_unknown_signatures": len(missing)}
 
 
+def validate_release_freshness(values: dict[str, str], label: str, now: datetime,
+                               max_age_hours: int | None) -> None:
+    if not values.get("Date"):
+        raise EvidenceBlocked(f"{label} has no Release Date")
+    date = parsedate_to_datetime(values["Date"])
+    if date.tzinfo is None:
+        raise EvidenceBlocked(f"{label} Release Date has no timezone")
+    if date > now + timedelta(minutes=5):
+        raise EvidenceBlocked(f"{label} is future-dated")
+    until = values.get("Valid-Until")
+    if until:
+        expiry = parsedate_to_datetime(until)
+        if expiry.tzinfo is None or now > expiry:
+            raise EvidenceBlocked(f"{label} is expired or has an invalid Valid-Until")
+    elif max_age_hours is not None and now - date > timedelta(hours=max_age_hours):
+        raise EvidenceBlocked(f"{label} lacks Valid-Until and exceeds freshness window")
+
+
 def verify_release(url: str, keyring: Path, expected_fingerprints: tuple[str, ...],
                    evidence: Path, label: str, expected_suite: str, expected_codename: str,
                    max_age_hours: int | None = 24) -> tuple[bytes, str]:
@@ -218,18 +236,7 @@ def verify_release(url: str, keyring: Path, expected_fingerprints: tuple[str, ..
     values = {m.group(1): m.group(2).strip() for m in re.finditer(r"^(Date|Valid-Until|Suite|Codename):\s*(.+)$", body, re.M)}
     if values.get("Suite") != expected_suite or values.get("Codename") != expected_codename:
         raise EvidenceBlocked(f"{label} suite/codename identity mismatch")
-    if not values.get("Date"):
-        raise EvidenceBlocked(f"{label} has no Release Date")
-    date = parsedate_to_datetime(values["Date"])
-    now = datetime.now(timezone.utc)
-    if date > now + timedelta(minutes=5):
-        raise EvidenceBlocked(f"{label} is future-dated")
-    until = values.get("Valid-Until")
-    if until:
-        if now > parsedate_to_datetime(until):
-            raise EvidenceBlocked(f"{label} is expired")
-    elif max_age_hours is not None and now - date > timedelta(hours=max_age_hours):
-        raise EvidenceBlocked(f"{label} lacks Valid-Until and exceeds freshness window")
+    validate_release_freshness(values, label, datetime.now(timezone.utc), max_age_hours)
     (evidence / f"{label}-release-fields.txt").write_text(
         "\n".join(f"{k}={values.get(k, 'ABSENT')}" for k in ("Suite", "Codename", "Date", "Valid-Until")) + "\n",
         encoding="utf-8")
@@ -394,11 +401,17 @@ def main() -> int:
         pinned_ubuntu_ring = work / "ubuntu-pinned.gpg"
         pinned_ubuntu_ring.write_bytes(exported_ubuntu.stdout)
         ubuntu_suites = ((UBUNTU_BASE, "noble"), (UBUNTU_BASE, "noble-updates"), (UBUNTU_SECURITY, "noble-security"))
+        (evidence / "ubuntu-freshness-policy.txt").write_text(
+            "IMMUTABLE_RELEASE=noble; Valid-Until absent; signed Release Date retained as provenance, not freshness proof\n"
+            "MUTABLE_SUITES=noble-updates,noble-security; MAX_AGE_HOURS=720\n"
+            "NOBLE_BASE_PACKAGE_VULNERABILITY_REVIEW=REQUIRES_CURRENT_FULL_SEMANTICS_OVAL_EVALUATION\n",
+            encoding="utf-8")
         ubuntu_indexes: dict[str, list[dict[str, str]]] = {}
         for base, suite in ubuntu_suites:
             rel_url = f"{base}/dists/{suite}/InRelease"
+            max_age = None if suite == "noble" else DEBIAN_TRIXIE_MAX_AGE_HOURS
             _, release = verify_release(rel_url, pinned_ubuntu_ring, (UBUNTU_ARCHIVE_FPR,), evidence,
-                                        f"ubuntu-{suite}", suite, "noble", DEBIAN_TRIXIE_MAX_AGE_HOURS)
+                                        f"ubuntu-{suite}", suite, "noble", max_age)
             if "main/binary-amd64/Packages.xz" not in release_sha256_entries(release):
                 raise EvidenceBlocked(f"Ubuntu {suite} Release identity/index path is not as expected")
             index_path = "main/binary-amd64/Packages.xz"

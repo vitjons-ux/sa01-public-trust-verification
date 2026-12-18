@@ -8,7 +8,7 @@ from pathlib import Path
 
 from scripts.route_b_controls import GateBlocked, final_status, kms_status, parse_osv_batch, security_status
 from scripts.openssl_trust_bridge import (DEBIAN_TRIXIE_MAX_AGE_HOURS, EvidenceBlocked, cleartext_body, package_stanzas,
-                                          release_sha256_entries, select_package, validate_gpgv_status,
+                                          release_sha256_entries, select_package, validate_gpgv_status, validate_release_freshness,
                                           write_sha256_manifest, pinned_signing_key_status)
 from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, dependency_clauses,
                                      resolve_static_graph, select_dependency_graph)
@@ -126,6 +126,16 @@ class RouteBControls(unittest.TestCase):
                  "Suite: noble\nCodename: noble\n\n"
                  "-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n")
         self.assertEqual(cleartext_body(value.encode()), "Suite: noble\nCodename: noble\n")
+
+    def test_immutable_noble_release_uses_signed_provenance_not_finite_freshness(self):
+        values = {"Date": "Thu, 25 Apr 2024 15:11:21 UTC"}
+        now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        validate_release_freshness(values, "ubuntu-noble", now, None)
+        with self.assertRaises(EvidenceBlocked):
+            validate_release_freshness(values, "ubuntu-noble-security", now, DEBIAN_TRIXIE_MAX_AGE_HOURS)
+        values["Valid-Until"] = "Fri, 26 Apr 2024 15:11:21 UTC"
+        with self.assertRaises(EvidenceBlocked):
+            validate_release_freshness(values, "ubuntu-noble", now, None)
 
     def test_release_sha256_duplicate_path_blocks(self):
         release = "SHA256:\n " + "a" * 64 + " 10 main/binary-amd64/Packages.xz\n " + "b" * 64 + " 10 main/binary-amd64/Packages.xz\nMD5Sum:\n"
