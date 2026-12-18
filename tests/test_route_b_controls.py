@@ -14,7 +14,9 @@ from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, depen
                                      materialize_authenticated_directory_symlink,
                                      resolve_static_graph, select_dependency_graph)
 from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status, oval_generator_timestamp,
+                                      oval_document_metadata, timestamp_utc_interval, canonical_vex_disposition,
                                       require_dataset_set, validate_evaluator_result, verifier_gate)
+from scripts.openssl_profile import KMSProfileBlocked, inspect_bounded_kms_profile
 from scripts.openssl_observability import StageJournal
 
 
@@ -198,26 +200,88 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
             self.assertNotIn(str(root), json.dumps(row))
 
     def test_oval_generator_timestamp_is_read_from_namespaced_generator(self):
-        xml = (b'<oval_definitions xmlns="urn:oval:test"><generator><timestamp>'
+        xml = (b'<oval_definitions xmlns="urn:oval:test"><generator><schema_version>5.11.2</schema_version><timestamp>'
                b'2026-12-18T06:00:00Z</timestamp></generator></oval_definitions>')
         self.assertEqual(oval_generator_timestamp(xml), "2026-12-18T06:00:00Z")
+        metadata = oval_document_metadata(xml)
+        self.assertEqual(metadata.schema_versions, ("5.11.2",))
+        self.assertEqual(metadata.timestamp_type, "xsd:dateTime")
 
     def test_oval_missing_or_ambiguous_generator_timestamp_blocks(self):
         for xml in (
-            b'<oval_definitions xmlns="urn:oval:test"><generator/></oval_definitions>',
-            b'<oval_definitions xmlns="urn:oval:test"><generator><timestamp>2026-01-01T00:00:00Z</timestamp>'
+            b'<oval_definitions xmlns="urn:oval:test"><generator><schema_version>5.11.2</schema_version></generator></oval_definitions>',
+            b'<oval_definitions xmlns="urn:oval:test"><generator><schema_version>5.11.2</schema_version><timestamp>2026-01-01T00:00:00Z</timestamp>'
             b'<timestamp>2026-01-02T00:00:00Z</timestamp></generator></oval_definitions>',
         ):
             with self.subTest(xml=xml), self.assertRaises(AdvisoryBlocked):
                 oval_generator_timestamp(xml)
 
-    def test_oval_generator_timestamp_without_timezone_blocks_freshness(self):
-        now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    def test_oval_timestamp_with_explicit_timezone_passes_freshness(self):
+        now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
+                               "2026-12-18T06:00:00Z", "2026-12-18T06:00:00Z", "a" * 64,
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        self.assertEqual(dataset_status(record, now=now, max_age=timedelta(hours=24)),
+                         "FRESH_WITH_HTTPS_AUTHENTICATION_LIMITATION")
+
+    def test_oval_timestamp_without_timezone_checks_entire_interval_and_blocks_future(self):
+        now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
         record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
                                "2026-12-18T06:00:00Z", "2026-12-18T06:00:00", "a" * 64,
-                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
-        with self.assertRaisesRegex(AdvisoryBlocked, "must include a timezone"):
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval reaches future"):
             dataset_status(record, now=now, max_age=timedelta(hours=24))
+
+    def test_oval_timestamp_without_timezone_checks_entire_interval_and_blocks_stale(self):
+        now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
+                               "2026-12-18T12:00:00Z", "2026-12-18T00:00:00", "a" * 64,
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval is stale"):
+            dataset_status(record, now=now, max_age=timedelta(hours=24))
+
+    def test_oval_explicit_future_timestamp_blocks(self):
+        now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2",
+                               "2026-12-18T06:00:00Z", "2026-12-18T06:06:00Z", "b" * 64,
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval reaches future"):
+            dataset_status(record, now=now, max_age=timedelta(hours=24))
+
+    def test_oval_timezone_interval_uses_w3c_fourteen_hour_limit(self):
+        start, end = timestamp_utc_interval("2026-12-18T14:00:00+14:00")
+        self.assertEqual(start, datetime(2026, 12, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual(end, start)
+        with self.assertRaisesRegex(AdvisoryBlocked, "maximum offset"):
+            timestamp_utc_interval("2026-12-18T14:01:00+14:01")
+
+    def test_ubuntu_vex_status_requires_one_known_exact_disposition(self):
+        self.assertEqual(canonical_vex_disposition(["fixed"]), "SUPPLEMENTARY_FIXED")
+        self.assertEqual(canonical_vex_disposition(["affected"]), "BLOCKED_AFFECTED")
+        for statuses in ([], ["fixed", "not_affected"], ["unknown"]):
+            with self.subTest(statuses=statuses), self.assertRaises(AdvisoryBlocked):
+                canonical_vex_disposition(statuses)
+
+    def test_inert_profile_hash_is_bound_to_exact_content_and_regular_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "openssl-kms-minimal.cnf"
+            from scripts.openssl_profile import PROFILE_BYTES
+            path.write_bytes(PROFILE_BYTES)
+            digest = inspect_bounded_kms_profile(path)
+            self.assertEqual(digest, hashlib.sha256(PROFILE_BYTES).hexdigest())
+            path.write_bytes(PROFILE_BYTES + b"openssl_conf=override\n")
+            with self.assertRaises(KMSProfileBlocked):
+                inspect_bounded_kms_profile(path)
+
+    def test_profile_symlink_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target.cnf"
+            target.write_text("# inert\n", encoding="utf-8")
+            link = root / "profile.cnf"
+            link.symlink_to(target)
+            with self.assertRaises(KMSProfileBlocked):
+                inspect_bounded_kms_profile(link)
 
     def test_manifest_covers_files_created_after_status_collection(self):
         tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name)
@@ -365,6 +429,49 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
                 verify_configuration(conf, root, hashlib.sha256(conf.read_bytes()).hexdigest(), False)
         finally: tmp.cleanup()
 
+    def test_authenticated_inert_configuration_resolves_under_runtime_root(self):
+        from scripts.openssl_runtime import verify_configuration
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "etc/ssl/openssl.cnf"
+            conf.parent.mkdir(parents=True)
+            conf.write_text("# no active OpenSSL directives\n\n", encoding="utf-8")
+            digest = hashlib.sha256(conf.read_bytes()).hexdigest()
+            self.assertEqual(verify_configuration(conf, root, digest, True), digest)
+
+    def test_system_configuration_active_constructs_fail_closed(self):
+        from scripts.openssl_runtime import verify_configuration
+        active_configs = (
+            ".include = /etc/ssl/conf.d",
+            "openssl_conf = openssl_init",
+            "[provider_sect]\ndefault = default_sect\n",
+            "dynamic_path = ${MODULE_PATH}",
+            "engines = engine_section",
+            "default_properties = fips=yes",
+            "openssl_conf = first\nopenssl_conf = second",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "openssl.cnf"
+            for content in active_configs:
+                with self.subTest(content=content):
+                    conf.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeBlocked, "full semantic binding"):
+                        verify_configuration(conf, root, hashlib.sha256(conf.read_bytes()).hexdigest(), True)
+
+    def test_configuration_symlink_escape_blocks(self):
+        from scripts.openssl_runtime import verify_configuration
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "runtime"
+            root.mkdir()
+            outside = base / "outside.cnf"
+            outside.write_text("# outside\n", encoding="utf-8")
+            link = root / "openssl.cnf"
+            link.symlink_to(outside)
+            with self.assertRaises(RuntimeBlocked):
+                verify_configuration(link, root, hashlib.sha256(outside.read_bytes()).hexdigest(), True)
+
     def test_dependency_parser_rejects_architecture_conditions(self):
         with self.assertRaises(RuntimeBlocked):
             dependency_clauses("libc6 [arm64]")
@@ -398,8 +505,8 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
     def test_stale_oval_dataset_blocks(self):
         now = datetime.now(timezone.utc)
         record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2", (now - timedelta(days=2)).isoformat(),
-            (now - timedelta(days=2)).isoformat(), "a" * 64, "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
-        with self.assertRaises(AdvisoryBlocked):
+            (now - timedelta(days=2)).isoformat(), "a" * 64, "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval is stale"):
             dataset_status(record, now=now, max_age=timedelta(hours=24))
 
     def test_missing_required_oval_dataset_blocks(self):

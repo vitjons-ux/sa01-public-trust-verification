@@ -23,16 +23,20 @@ from hashlib import sha256
 from pathlib import Path
 
 try:
-    from scripts.openssl_advisory import (DatasetRecord, dataset_status, oval_generator_timestamp,
-                                          require_dataset_set, verifier_gate)
+    from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status,
+                                          oval_document_metadata, timestamp_utc_interval,
+                                          verifier_gate)
     from scripts.openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
+    from scripts.openssl_profile import bounded_kms_profile_evidence
     from scripts.openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
                                          materialize_authenticated_directory_symlink,
                                          resolve_static_graph, select_dependency_graph, verify_configuration)
 except ModuleNotFoundError:  # Direct ``python scripts/openssl_trust_bridge.py`` execution.
-    from openssl_advisory import (DatasetRecord, dataset_status, oval_generator_timestamp,
-                                  require_dataset_set, verifier_gate)
+    from openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status,
+                                  oval_document_metadata, timestamp_utc_interval,
+                                  verifier_gate)
     from openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
+    from openssl_profile import bounded_kms_profile_evidence
     from openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
                                  materialize_authenticated_directory_symlink,
                                  resolve_static_graph, select_dependency_graph, verify_configuration)
@@ -658,7 +662,7 @@ def main() -> int:
         statuses["CONFIGURATION_BINDING"] = "BLOCKED_PENDING_AUTHENTICATED_CONFIG_AND_CONTROLLED_RUNTIME_BINDING"
         statuses["OPENSSL_RUNTIME_CLOSURE"] = "BLOCKED_PENDING_ACTUAL_CONTROLLED_RUNTIME_BINDING"
         config_candidates = [runtime_root / "etc/ssl/openssl.cnf", runtime_root / "usr/lib/ssl/openssl.cnf"]
-        config_path = next((p for p in config_candidates if p.exists()), None)
+        config_path = next((p for p in config_candidates if p.exists() or p.is_symlink()), None)
         if config_path is None:
             statuses["CONFIGURATION_BINDING"] = "BLOCKED_CONFIGURATION_ABSENT"
             (evidence / "openssl-configuration-verification.txt").write_text(
@@ -666,11 +670,11 @@ def main() -> int:
             journal.finish("CONFIGURATION_VERIFICATION", "BLOCKED_CONFIGURATION_ABSENT",
                            evidence_id="openssl-configuration-verification.txt", error_category="MissingConfiguration")
         else:
-            config_resolved = config_path.resolve(strict=True)
-            config_rel = config_resolved.relative_to(runtime_root).as_posix()
-            config_owner = file_owners.get(config_rel)
             try:
-                verify_configuration(config_resolved, runtime_root,
+                config_resolved = config_path.resolve(strict=True)
+                config_rel = config_resolved.relative_to(runtime_root).as_posix()
+                config_owner = file_owners.get(config_rel)
+                verify_configuration(config_path, runtime_root,
                                      config_owner[2] if config_owner else "",
                                      bool(config_owner and not config_owner[2].startswith("SYMLINK:")))
                 statuses["CONFIGURATION_BINDING"] = "PASS_STATIC_PACKAGE_AUTHENTICATED; CONTROLLED_RUNTIME_BINDING_NOT_RUN"
@@ -693,42 +697,151 @@ def main() -> int:
                                traceback_text=traceback.format_exc(),
                                diagnostic_roots=diagnostic_roots)
 
-        # Official Canonical OVAL feeds are collected and freshness/hash-bound,
-        # but their criteria are not interpreted by this project code. The gate
-        # remains blocked until an independently accepted full-semantics SCAP
-        # evaluator provides results bound to this exact inventory and datasets.
+        journal.start("BOUNDED_KMS_PROFILE", "openssl-kms-bounded-profile.txt")
+        profile_path = Path(__file__).resolve().parents[1] / "profiles" / "openssl-kms-minimal.cnf"
+        try:
+            profile_evidence = bounded_kms_profile_evidence(profile_path, runtime_graph=graph,
+                                                            provider_rows=provider_files)
+            (evidence / "openssl-kms-bounded-profile.txt").write_text(profile_evidence, encoding="utf-8")
+            profile_digest = next(line.partition("=")[2] for line in profile_evidence.splitlines()
+                                  if line.startswith("PROFILE_SHA256="))
+            statuses["KMS_PROFILE_STATUS"] = "CONDITIONAL_STATIC_CANDIDATE_VALID; PRIMARY_KMS_EVIDENCE_REQUIRED"
+            statuses["KMS_PROFILE_SHA256"] = profile_digest
+            journal.finish("BOUNDED_KMS_PROFILE", "CONDITIONAL_STATIC_CANDIDATE_VALID; EXECUTION_NOT_RUN",
+                           objects_checked=1, evidence_id="openssl-kms-bounded-profile.txt",
+                           error_category="KMSPrimaryEvidenceMissing")
+        except Exception as exc:
+            statuses["KMS_PROFILE_STATUS"] = "BLOCKED"
+            statuses["KMS_PROFILE_SHA256"] = "NOT_ESTABLISHED"
+            journal.finish("BOUNDED_KMS_PROFILE", "BLOCKED", evidence_id="openssl-kms-bounded-profile.txt",
+                           error_category=type(exc).__name__, diagnostic=f"{type(exc).__name__}: {exc}",
+                           diagnostic_roots=diagnostic_roots)
+
+        # Collect and validate each official OVAL feed independently so a failure
+        # in one dataset cannot hide the other dataset's actual disposition.
+        import bz2
+        feed_urls = {
+            "cve": "https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
+            "usn": "https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2",
+        }
         oval_records: dict[str, DatasetRecord] = {}
+        oval_metadata = {}
+        oval_document_errors: dict[str, str] = {}
         journal.start("OVAL_DOCUMENT_VALIDATION", "ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
-        for name, url in (("cve", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2"),
-                          ("usn", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2")):
-            dataset_path = work / f"noble-{name}.oval.xml.bz2"
-            raw = fetch(url, dataset_path)
-            import bz2
-            xml_data = bz2.decompress(raw)
-            generated = oval_generator_timestamp(xml_data)
-            retrieved = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            record = DatasetRecord(url, retrieved, generated, sha256_bytes(raw),
-                                   "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
-            freshness = dataset_status(record, now=datetime.now(timezone.utc),
-                                       max_age=timedelta(hours=24))
-            oval_records[name] = record
-            (evidence / f"ubuntu-noble-{name}-oval.txt").write_text(
-                f"SOURCE_URL={url}\nRETRIEVED_UTC={retrieved}\nGENERATION_UTC={generated}\n"
-                f"SHA256={record.sha256}\nFRESHNESS={freshness}\n"
-                "AUTHENTICATION=HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE\n"
-                "CRITERIA_EVALUATION=NOT_RUN; NO_INDEPENDENTLY_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR\n",
-                encoding="utf-8")
-        require_dataset_set(oval_records, {"cve", "usn"})
-        journal.finish("OVAL_DOCUMENT_VALIDATION", "PASS_WITH_HTTPS_SOURCE_LIMITATION",
-                       objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
-        journal.not_run("OVAL_APPLICABILITY_EVALUATION", "No independently accepted full-semantics SCAP/OVAL evaluator is configured.")
-        journal.start("ADVISORY_CLEARANCE", "ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
-        journal.finish("ADVISORY_CLEARANCE", "BLOCKED_PENDING_FULL_SEMANTICS_EVALUATION",
+        for name, url in feed_urls.items():
+            record_path = evidence / f"ubuntu-noble-{name}-oval.txt"
+            try:
+                raw = fetch(url, work / f"noble-{name}.oval.xml.bz2")
+                xml_data = bz2.decompress(raw)
+                metadata = oval_document_metadata(xml_data)
+                retrieved = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                record = DatasetRecord(url, retrieved, metadata.generator_timestamp, sha256_bytes(raw),
+                                       "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", metadata.schema_versions)
+                oval_records[name] = record
+                oval_metadata[name] = metadata
+                (record_path).write_text(
+                    f"SOURCE_URL={url}\nRETRIEVED_UTC={retrieved}\n"
+                    f"GENERATOR_TIMESTAMP={metadata.generator_timestamp}\n"
+                    f"GENERATOR_TIMESTAMP_TYPE={metadata.timestamp_type}\n"
+                    f"OVAL_SCHEMA_VERSIONS={','.join(metadata.schema_versions)}\n"
+                    "OVAL_SCHEMA_TIMESTAMP_TYPE_SOURCE=https://github.com/OVALProject/Language/blob/master/schemas/oval-common-schema.xsd\n"
+                    "W3C_DATETIME_SEMANTICS_SOURCE=https://www.w3.org/TR/xmlschema-2/\n"
+                    "TIMESTAMP_MEANING=XML_DOCUMENT_COMPILE_TIME\n"
+                    "INDEPENDENT_AUTHENTICATED_PUBLICATION_TIME=NOT_AVAILABLE_IN_THIS_PIPELINE\n"
+                    "HTTP_LAST_MODIFIED=NOT_USED_AS_GENERATION_TIME\n"
+                    f"COMPRESSED_DATASET_SHA256={record.sha256}\n"
+                    "XML_SCHEMA_VALIDATION=NOT_RUN\n"
+                    "AUTHENTICATION=HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE\n",
+                    encoding="utf-8")
+            except Exception as exc:
+                oval_document_errors[name] = sanitize_diagnostic(
+                    f"{type(exc).__name__}: {exc or 'exception message is empty'}", diagnostic_roots)
+                record_path.write_text(
+                    f"SOURCE_URL={url}\nDOCUMENT_STATUS=BLOCKED\n"
+                    f"ERROR_CATEGORY={type(exc).__name__}\n"
+                    f"DIAGNOSTIC={oval_document_errors[name]}\n", encoding="utf-8")
+        if oval_document_errors:
+            doc_diag = "; ".join(f"{name}:{reason}" for name, reason in sorted(oval_document_errors.items()))
+            journal.finish("OVAL_DOCUMENT_VALIDATION", "BLOCKED_DOCUMENT_OR_METADATA_INVALID",
+                           objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt",
+                           error_category="OVALFeedDocumentError", diagnostic=doc_diag,
+                           diagnostic_roots=diagnostic_roots)
+        else:
+            journal.finish("OVAL_DOCUMENT_VALIDATION", "PASS_METADATA_ONLY; XSD_VALIDATION_NOT_RUN",
+                           objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+
+        journal.start("OVAL_FRESHNESS", "ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+        freshness_errors: dict[str, str] = {}
+        freshness_results: dict[str, str] = {}
+        for name, record in oval_records.items():
+            try:
+                freshness_results[name] = dataset_status(record, now=datetime.now(timezone.utc),
+                                                         max_age=timedelta(hours=24))
+            except AdvisoryBlocked as exc:
+                freshness_errors[name] = str(exc)
+            metadata = oval_metadata[name]
+            try:
+                earliest, latest = timestamp_utc_interval(metadata.generator_timestamp)
+                interval = f"[{earliest.isoformat()},{latest.isoformat()}]"
+            except AdvisoryBlocked:
+                interval = "UNAVAILABLE"
+            statuses[f"OVAL_{name.upper()}_SCHEMA_VERSIONS"] = ",".join(metadata.schema_versions)
+            statuses[f"OVAL_{name.upper()}_GENERATOR_TIMESTAMP_TYPE"] = metadata.timestamp_type
+            statuses[f"OVAL_{name.upper()}_GENERATION_UTC_INTERVAL"] = interval
+            statuses[f"OVAL_{name.upper()}_FRESHNESS"] = freshness_results.get(name, "BLOCKED")
+            path = evidence / f"ubuntu-noble-{name}-oval.txt"
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(f"GENERATION_UTC_INTERVAL={interval}\n")
+                stream.write(f"FRESHNESS={freshness_results.get(name, 'BLOCKED')}\n")
+                if name in freshness_errors:
+                    stream.write(f"FRESHNESS_BLOCKER={freshness_errors[name]}\n")
+        missing_feeds = sorted(set(feed_urls) - set(oval_records))
+        for name in missing_feeds:
+            statuses[f"OVAL_{name.upper()}_FRESHNESS"] = "BLOCKED_DOCUMENT_NOT_AVAILABLE"
+        if freshness_errors or missing_feeds or len(oval_records) != len(feed_urls):
+            freshness_diag = "; ".join(
+                [f"{name}:{reason}" for name, reason in sorted(freshness_errors.items())]
+                + [f"{name}:document unavailable" for name in missing_feeds]
+            ) or "one or more required OVAL feeds were not validated"
+            journal.finish("OVAL_FRESHNESS", "BLOCKED_FRESHNESS_OR_FEED_INCOMPLETE",
+                           objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt",
+                           error_category="FreshnessOrRequiredFeedBlocked", diagnostic=freshness_diag)
+        else:
+            journal.finish("OVAL_FRESHNESS", "PASS_WITH_HTTPS_SOURCE_LIMITATION",
+                           objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+
+        (evidence / "advisory-source-assessment.txt").write_text(
+            "CANONICAL_OSV_REFERENCE=https://documentation.ubuntu.com/security/security-updates/osv/\n"
+            "CANONICAL_OPENVEX_REFERENCE=https://documentation.ubuntu.com/security/security-features/vex-sbom/\n"
+            "CANONICAL_OVAL_REFERENCE=https://documentation.ubuntu.com/security/security-updates/oval/\n"
+            "CANONICAL_OSV=SUPPLEMENTARY_CANDIDATE; package/source/binary and exact Debian-version mapping required\n"
+            "CANONICAL_OSV_MAPPING=Ubuntu source package and release plus exact ecosystem_specific binary/version; compare Debian versions\n"
+            "CANONICAL_OSV_NOT_AFFECTED_OR_DNE=OMITTED_FROM_AFFECTED; ABSENCE_IS_NOT_A_COMPLETE_INVENTORY_PROOF\n"
+            "CANONICAL_OSV_NEEDS_TRIAGE_NEEDED_IGNORED_PENDING_DEFERRED_IN_PROGRESS=NO_FIXED_VERSION; BLOCKING_OR_UNRESOLVED\n"
+            "CANONICAL_OSV_RELEASED=FIXED_RANGE_RECORDED; EXACT_PACKAGE_VERSION_EVALUATION_REQUIRED\n"
+            "CANONICAL_OSV_ABSENCE_OF_AFFECTED_ENTRY=NOT_PROOF_OF_SAFETY\n"
+            "CANONICAL_OPENVEX=SUPPLEMENTARY_CANDIDATE; exact Ubuntu PURL and one unambiguous status required\n"
+            "CANONICAL_OPENVEX_PACKAGE_ID=EXACT_PKG_DEB_UBUNTU_NAME_VERSION_ARCH_DISTRO; NO_ABBREVIATED_VERSION_MATCH\n"
+            "CANONICAL_VEX_AFFECTED_OR_UNDER_INVESTIGATION=BLOCKING\n"
+            "CANONICAL_VEX_FIXED_OR_NOT_AFFECTED=SUPPLEMENTARY_DISPOSITION_ONLY\n"
+            "OSV_VEX_DATASET_PROVENANCE_AND_FRESHNESS=NOT_ACCEPTED_BY_THIS_RUN\n"
+            "MANDATORY_OVAL_GATE=RETAINED; NO_SOURCE_SUBSTITUTION\n"
+            "FULL_SEMANTICS_SCAP_EVALUATOR=NOT_CONFIGURED_OR_INDEPENDENTLY_ACCEPTED\n",
+            encoding="utf-8")
+        journal.not_run("OVAL_APPLICABILITY_EVALUATION",
+                        "No independently accepted full-semantics SCAP/OVAL evaluator is configured.")
+        journal.start("ADVISORY_CLEARANCE", "advisory-source-assessment.txt;ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+        journal.finish("ADVISORY_CLEARANCE", "BLOCKED_PENDING_FRESH_OVAL_AND_ACCEPTED_FULL_SEMANTICS_EVALUATOR",
                        objects_checked=len(oval_records),
-                       evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt",
-                       error_category="EvaluatorNotAccepted")
+                       evidence_id="advisory-source-assessment.txt;ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt",
+                       error_category="EvaluatorNotAcceptedOrOVALFreshnessNotEstablished")
         journal.set_result("INDEPENDENT_TRUST_ANCHOR", "NOT_ESTABLISHED",
                            evidence_id="trust-anchor-pins.txt", error_category="IndependentRootEvidenceMissing")
+        (evidence / "independent-trust-root-limitation.txt").write_text(
+            "INITIAL_DEBIAN_FINGERPRINT_AUTHORITY=NOT_ESTABLISHED\n"
+            "PUBLIC_HTTPS_PAGES_AND_FINGERPRINT_MATCHES=CORROBORATION_ONLY_NOT_INDEPENDENT_ROOT_PROOF\n"
+            "REQUIRED=AUTHENTICATED_OUT_OF_BAND_OWNER_OR_INDEPENDENT_REVIEWER_BINDING_TO_THE_INITIAL_ARCHIVE_ROOT\n"
+            "STATUS=BLOCKED\n", encoding="utf-8")
         statuses["CVE_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
         statuses["USN_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
         statuses["UNRESOLVED_APPLICABLE_ADVISORIES"] = "UNKNOWN"

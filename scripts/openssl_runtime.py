@@ -299,6 +299,15 @@ def resolve_static_graph(*, root: Path, executable: Path, interpreter: str,
 
 def verify_configuration(path: Path, root: Path, expected_sha256: str,
                          authenticated: bool) -> str:
+    """Accept only an authenticated, inert configuration file.
+
+    This is intentionally not an OpenSSL configuration parser. Any active
+    syntax (including includes, pragmas, variables, providers, engines, and
+    overrides) remains blocked until a complete semantic binder is available.
+    The bounded KMS candidate is validated separately by openssl_profile.py.
+    """
+    if path.is_symlink():
+        raise RuntimeBlocked("system OpenSSL configuration is a symlink and is not bound by this check")
     resolved = _inside(root.resolve(strict=True), path)
     actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
     if not authenticated:
@@ -306,6 +315,10 @@ def verify_configuration(path: Path, root: Path, expected_sha256: str,
     if actual != expected_sha256 or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise RuntimeBlocked("OpenSSL configuration hash mismatch")
     content = resolved.read_text(encoding="utf-8", errors="strict")
-    if re.search(r"(?im)^\s*(\.include|include|dynamic_path|module|engine|providers?|activate|default_properties)\b", content):
-        raise RuntimeBlocked("configuration contains unresolved includes or dynamically loaded components")
+    active_lines = [line for line in content.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+    if active_lines:
+        raise RuntimeBlocked(
+            "system OpenSSL configuration contains active syntax; full semantic binding is not implemented"
+        )
     return actual

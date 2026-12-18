@@ -111,7 +111,7 @@ def main() -> int:
         lines.append("- No evidence files produced.")
 
     lines += ["", "## Trust gates", ""]
-    for key in ("OPENSSL_RUNTIME_CLOSURE", "OPENSSL_ADVISORY_CLEARANCE", "INDEPENDENT_TRUST_ANCHOR", "OPENSSL_VERIFIER_TRUST", "KMS_MATHEMATICAL_VERIFICATION", "KMS_KEY_AUTHORITY", "TUF_TRUST_ANCHOR", "COSIGN_EXECUTION"):
+    for key in ("OPENSSL_RUNTIME_CLOSURE", "OPENSSL_ADVISORY_CLEARANCE", "INDEPENDENT_TRUST_ANCHOR", "OPENSSL_VERIFIER_TRUST", "KMS_PROFILE_STATUS", "KMS_PROFILE_SHA256", "KMS_MATHEMATICAL_VERIFICATION", "KMS_KEY_AUTHORITY", "TUF_TRUST_ANCHOR", "OVAL_CVE_FRESHNESS", "OVAL_USN_FRESHNESS", "COSIGN_EXECUTION"):
         lines.append(f"- `{key}`: `{sanitize_diagnostic(gate.get(key, 'NOT_RUN'))}`")
     lines += ["", f"Bridge exit: `{args.bridge_exit}`. Missing or incomplete evidence remains blocking.", ""]
     Path(summary_path).write_text("\n".join(lines), encoding="utf-8")

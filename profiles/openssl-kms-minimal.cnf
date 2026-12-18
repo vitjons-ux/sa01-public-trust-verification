@@ -1,0 +1,4 @@
+# JARVIS Route B bounded KMS verification profile candidate.
+# Intentionally contains no active directives, includes, providers, or engines.
+# Runtime use still requires the exact authenticated binary, libraries, provider,
+# key, signature, and an explicitly controlled empty environment.

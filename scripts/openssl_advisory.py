@@ -21,13 +21,26 @@ class AdvisoryBlocked(ValueError):
 class DatasetRecord:
     url: str
     retrieved_utc: str
-    generated_utc: str
+    generated_timestamp: str
     sha256: str
     authentication: str
+    schema_versions: tuple[str, ...] = ()
 
 
-def oval_generator_timestamp(document: bytes) -> str:
-    """Return the unique OVAL generator timestamp from a definitions document."""
+@dataclass(frozen=True)
+class OvalDocumentMetadata:
+    schema_versions: tuple[str, ...]
+    generator_timestamp: str
+    timestamp_type: str = "xsd:dateTime"
+
+
+_XSD_DATETIME = re.compile(
+    r"^-?\d{4,}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def oval_document_metadata(document: bytes) -> OvalDocumentMetadata:
+    """Extract the OVAL generator version(s) and timestamp without assigning a timezone."""
     if not isinstance(document, bytes) or not document:
         raise AdvisoryBlocked("OVAL document is empty or has an invalid type")
     try:
@@ -43,31 +56,101 @@ def oval_generator_timestamp(document: bytes) -> str:
     generators = [child for child in root if local_name(child.tag) == "generator"]
     if len(generators) != 1:
         raise AdvisoryBlocked("OVAL document must contain exactly one generator")
+    versions = tuple((child.text or "").strip() for child in generators[0]
+                     if local_name(child.tag) == "schema_version")
+    if (not versions or any(not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value) for value in versions)
+            or len(set(versions)) != len(versions)):
+        raise AdvisoryBlocked("OVAL generator schema_version metadata is absent, malformed, or duplicated")
     timestamps = [child for child in generators[0] if local_name(child.tag) == "timestamp"]
     if len(timestamps) != 1 or not (timestamps[0].text or "").strip():
         raise AdvisoryBlocked("OVAL generator must contain exactly one nonempty timestamp")
-    return timestamps[0].text.strip()
+    return OvalDocumentMetadata(versions, timestamps[0].text.strip())
+
+
+def oval_generator_timestamp(document: bytes) -> str:
+    """Return the unique OVAL generator timestamp from a definitions document."""
+    return oval_document_metadata(document).generator_timestamp
+
+
+def timestamp_utc_interval(value: str) -> tuple[datetime, datetime]:
+    """Map XML Schema dateTime to a conservative UTC interval.
+
+    An explicit timezone yields one UTC instant. With no timezone, W3C's legal
+    timezone range produces the full UTC interval [local-14h, local+14h].
+    """
+    if not isinstance(value, str) or not _XSD_DATETIME.fullmatch(value):
+        raise AdvisoryBlocked("OVAL timestamp is not in supported XML Schema dateTime lexical form")
+    zone_match = re.search(r"(Z|([+-])(\d{2}):(\d{2}))$", value)
+    if zone_match and zone_match.group(1) != "Z":
+        hours, minutes = int(zone_match.group(3)), int(zone_match.group(4))
+        if hours > 14 or minutes > 59 or (hours == 14 and minutes != 0):
+            raise AdvisoryBlocked("OVAL timestamp timezone exceeds the W3C maximum offset of 14 hours")
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            nominal = parsed.replace(tzinfo=timezone.utc)
+            return nominal - timedelta(hours=14), nominal + timedelta(hours=14)
+        instant = parsed.astimezone(timezone.utc)
+        return instant, instant
+    except (ValueError, OverflowError) as exc:
+        raise AdvisoryBlocked("OVAL timestamp is malformed or outside the supported date range") from exc
 
 
 def dataset_status(record: DatasetRecord, *, now: datetime, max_age: timedelta) -> str:
     try:
         retrieved = datetime.fromisoformat(record.retrieved_utc.replace("Z", "+00:00"))
-        generated = datetime.fromisoformat(record.generated_utc.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise AdvisoryBlocked("OVAL dataset timestamp is missing or malformed") from exc
-    if retrieved.tzinfo is None or generated.tzinfo is None:
-        raise AdvisoryBlocked("OVAL timestamps must include a timezone")
+        raise AdvisoryBlocked("OVAL retrieval timestamp is missing or malformed") from exc
+    if retrieved.tzinfo is None or now.tzinfo is None:
+        raise AdvisoryBlocked("OVAL retrieval and comparison timestamps must include a timezone")
+    if not record.schema_versions or any(not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", v)
+                                         for v in record.schema_versions):
+        raise AdvisoryBlocked("OVAL schema version is absent or malformed")
+    generated_start, generated_end = timestamp_utc_interval(record.generated_timestamp)
     if not re.fullmatch(r"[0-9a-f]{64}", record.sha256):
         raise AdvisoryBlocked("OVAL dataset SHA-256 is invalid")
     if not record.url.startswith("https://security-metadata.canonical.com/oval/com.ubuntu.noble."):
         raise AdvisoryBlocked("OVAL dataset source is not the official Noble feed")
-    if generated > now + timedelta(minutes=5) or retrieved > now + timedelta(minutes=5):
-        raise AdvisoryBlocked("OVAL dataset timestamp is in the future")
-    if now - generated > max_age or now - retrieved > max_age:
-        raise AdvisoryBlocked("OVAL dataset is stale")
+    now_utc = now.astimezone(timezone.utc)
+    retrieved_utc = retrieved.astimezone(timezone.utc)
+    oldest_allowed = now_utc - max_age
+    newest_allowed = now_utc + timedelta(minutes=5)
+    if generated_start < oldest_allowed:
+        raise AdvisoryBlocked(
+            f"OVAL generation interval is stale: earliest={generated_start.isoformat()} oldest_allowed={oldest_allowed.isoformat()}"
+        )
+    if generated_end > newest_allowed:
+        raise AdvisoryBlocked(
+            f"OVAL generation interval reaches future: latest={generated_end.isoformat()} newest_allowed={newest_allowed.isoformat()}"
+        )
+    if retrieved_utc > newest_allowed:
+        raise AdvisoryBlocked("OVAL retrieval timestamp is in the future")
+    if retrieved_utc < oldest_allowed:
+        raise AdvisoryBlocked("OVAL dataset retrieval is stale")
     if record.authentication != "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE":
         raise AdvisoryBlocked("OVAL dataset authentication method is unrecognized")
     return "FRESH_WITH_HTTPS_AUTHENTICATION_LIMITATION"
+
+
+def canonical_vex_disposition(statuses: list[str]) -> str:
+    """Map one exact Ubuntu OpenVEX status; absence or ambiguity always blocks.
+
+    This is a supplementary status validator, not a package applicability
+    evaluator and not a replacement for the mandatory OVAL/SCAP gate.
+    """
+    if not isinstance(statuses, list) or len(statuses) != 1:
+        raise AdvisoryBlocked("Ubuntu VEX status is absent or ambiguous for the exact package-vulnerability pair")
+    status = statuses[0]
+    mapping = {
+        "affected": "BLOCKED_AFFECTED",
+        "under_investigation": "BLOCKED_UNDER_INVESTIGATION",
+        "fixed": "SUPPLEMENTARY_FIXED",
+        "not_affected": "SUPPLEMENTARY_NOT_AFFECTED",
+    }
+    if not isinstance(status, str) or status not in mapping:
+        raise AdvisoryBlocked("Ubuntu VEX status is unrecognized")
+    return mapping[status]
 
 
 def require_dataset_set(records: dict[str, DatasetRecord], expected: set[str]) -> None:
