@@ -17,6 +17,8 @@ on:
     paths:
       - .github/workflows/route-b-linux.yml
       - scripts/route_b_controls.py
+      - scripts/sigstore_tuf_target.py
+      - tests/test_sigstore_tuf_target.py
 
 permissions:
   contents: read
@@ -323,10 +325,74 @@ jobs:
           echo "dependency_security=PASS" >> "$GITHUB_OUTPUT"
           echo "DEPENDENCY_SECURITY=PASS"
           echo "cosign=true" >> "$GITHUB_OUTPUT"
+          echo "openssl_verifier_gate=NOT_ESTABLISHED" >> "$GITHUB_OUTPUT"
+          echo "OPENSSL_VERIFIER_GATE=NOT_ESTABLISHED; PROFILE_RUNTIME_AND_ADVISORY_GATES_NOT_COMPLETE"
+
+      - name: Select verified Go toolchain for pinned TUF client
+        id: tuf_go
+        if: always() && steps.gh.outputs.ok == 'true' && steps.cosign.outputs.cosign == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: false
+
+      - name: Resolve Sigstore artifact.pub through TUF metadata
+        id: tuf
+        if: always() && steps.gh.outputs.ok == 'true' && steps.cosign.outputs.cosign == 'true' && steps.tuf_go.outcome == 'success'
+        shell: bash
+        env:
+          SIGSTORE_TUF_CLIENT_VERSION: "v2.6.0"
+          SIGSTORE_TUF_ROOT10_SHA256: "836bff947925edfc23eb9ce17af66fb1e43bb5e2bdd240520985ae52b585eae9"
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sa01"
+          TUF="$WORK/sigstore-tuf"
+          META_URL="https://tuf-repo-cdn.sigstore.dev"
+          TARGET_URL="https://tuf-repo-cdn.sigstore.dev/targets"
+          mkdir -p "$TUF/gobin" "$TUF/gopath" "$TUF/home" "$TUF/bootstrap"
+
+          python3 -m unittest -v tests.test_sigstore_tuf_target | tee "$WORK/tuf-target-unit-tests.txt"
+          export GOBIN="$TUF/gobin" GOPATH="$TUF/gopath" HOME="$TUF/home"
+          export GOPROXY='https://proxy.golang.org,direct' GOSUMDB='sum.golang.org' GOTOOLCHAIN=local CGO_ENABLED=0
+          go version | tee "$WORK/tuf-go-version.txt"
+          go install "github.com/theupdateframework/go-tuf/v2/examples/cli/tuf-client@$SIGSTORE_TUF_CLIENT_VERSION"
+          go version -m "$GOBIN/tuf-client" | tee "$WORK/tuf-client-buildinfo.txt"
+          grep -F "mod github.com/theupdateframework/go-tuf/v2 $SIGSTORE_TUF_CLIENT_VERSION" "$WORK/tuf-client-buildinfo.txt"
+          sha256sum "$GOBIN/tuf-client" | tee "$WORK/tuf-client-sha256.txt"
+          echo 'TUF_CLIENT_SOURCE=GO_MODULE_SUMDB_VERIFIED; VERSION=v2.6.0; COSIGN_EXECUTION=NOT_RUN'
+
+          curl --proto '=https' --tlsv1.2 -fsSLo "$TUF/bootstrap/10.root.json" "https://raw.githubusercontent.com/sigstore/root-signing/03f9c7e0023c917b60eb7431e87f47e6a636f37a/metadata/root_history/10.root.json"
+          echo "$SIGSTORE_TUF_ROOT10_SHA256  $TUF/bootstrap/10.root.json" | sha256sum -c -
+          python3 - "$TUF/bootstrap/10.root.json" <<'PY'
+          import json,sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              doc=json.load(f)
+          signed=doc.get("signed") if isinstance(doc,dict) else None
+          if not isinstance(signed,dict) or signed.get("_type")!="root" or signed.get("version")!=10 or signed.get("consistent_snapshot") is not True:
+              raise SystemExit("Sigstore bootstrap file is not compatible root version 10 with consistent snapshots")
+          print("TUF_BOOTSTRAP_ROOT_VERSION=10")
+          print("TUF_BOOTSTRAP_ROOT_AUTHORITY=NOT_ESTABLISHED")
+          PY
+
+          cp "$TUF/bootstrap/10.root.json" "$TUF/root.json"
+          cd "$TUF"
+          "$GOBIN/tuf-client" --url "$META_URL" init --file root.json | tee "$WORK/tuf-client-init.txt"
+          "$GOBIN/tuf-client" --verbose get --url "$META_URL" --turl "$TARGET_URL" artifact.pub | tee "$WORK/tuf-client-refresh.txt"
+          python3 "$GITHUB_WORKSPACE/scripts/sigstore_tuf_target.py" "$TUF/tuf_metadata" "$TUF/tuf_download" | tee "$WORK/tuf-target-evidence.txt"
+          echo 'TUF_SEQUENTIAL_CURRENT_ROOT_AND_METADATA_CHECK=CLIENT_REFRESH_COMPLETED_FROM_CANDIDATE_ROOT10'
+          echo 'TUF_HISTORICAL_ROOT1_TO_ROOT10_CRYPTOGRAPHIC_REVALIDATION=NOT_PERFORMED_BY_CURRENT_CLIENT; PRESERVED_AS_OPEN'
+          echo 'TUF_CONSISTENT_SNAPSHOT=ENFORCED_BY_DEFAULT_HASH_PREFIXED_REMOTE_PATH_AND_ROOT_POLICY'
+          echo 'TUF_TARGET_LENGTH_AND_SHA256=MATCH'
+          echo 'INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED'
+          echo 'TUF_TARGET_KEY_AUTHORITY=NOT_ESTABLISHED'
+          echo 'tuf_target_bytes=PASS' >> "$GITHUB_OUTPUT"
+          echo 'tuf_key_binding=NOT_ESTABLISHED' >> "$GITHUB_OUTPUT"
+          echo 'trust_anchor=NOT_ESTABLISHED' >> "$GITHUB_OUTPUT"
 
       - name: OpenSSL KMS signature verification
         id: kms
-        if: always() && steps.gh.outputs.ok == 'true'
+        if: always() && steps.gh.outputs.ok == 'true' && steps.tuf.outputs.trust_anchor == 'ESTABLISHED' && steps.tuf.outputs.tuf_key_binding == 'AUTHENTICATED' && steps.cosign.outputs.slsa_status == 'VERIFIED' && steps.cosign.outputs.dependency_security == 'PASS' && steps.cosign.outputs.openssl_verifier_gate == 'PASS'
         shell: bash
         run: |
           set -euo pipefail
@@ -355,30 +421,23 @@ jobs:
           python3 scripts/route_b_controls.py --kms false false false || true
           echo "result=NOT_RUN" >> "$GITHUB_OUTPUT"
           exit 0
-          curl --proto '=https' --tlsv1.2 -fsSLo "$D/artifact.pub" https://tuf-repo-cdn.sigstore.dev/targets/artifact.pub
-          jq -r '.messageSignature.signature' "$D/cosign-linux-amd64-kms.sigstore.json" | base64 --decode > "$D/kms.sig"
-          openssl dgst -sha256 -verify "$D/artifact.pub" -signature "$D/kms.sig" "$D/cosign-linux-amd64" | tee "$WORK/openssl-kms.txt"
-          sha256sum "$D/artifact.pub"
-          python3 scripts/route_b_controls.py --kms trusted valid false | tee "$WORK/kms-status.txt"
-          echo "KMS_SIGNATURE_RESULT=CRYPTOGRAPHIC_CHECK_ONLY"
-          echo "ARTIFACT_PUB_TUF_TARGET_BINDING=NOT_AUTHENTICATED; TRUST_ACCEPTANCE=BLOCKED"
-          echo "result=CRYPTOGRAPHICALLY_VALID" >> "$GITHUB_OUTPUT"
 
       - name: Final limitations
         if: always()
         shell: bash
         run: |
           echo "Only public artifact and runner metadata were accessed."
-          echo "No system package installation; Cosign executable not run; no Docker or test execution."
-          echo "OpenSSL KMS success is not trusted until artifact.pub TUF target binding is authenticated."
+          echo "No system package installation; pinned TUF client was built in runner temporary storage; Cosign executable not run; no Docker or ISO tests."
+          echo "TUF target bytes are checked against refreshed signed metadata, but initial root authority remains NOT_ESTABLISHED."
           echo "COSIGN_SLSA_BUILD_ATTESTATION=${{ steps.cosign.outputs.slsa_status || 'NOT_RECORDED' }}"
-          echo "COSIGN_TUF_ARTIFACT_KEY_BINDING=${{ steps.cosign.outputs.tuf_key_binding || 'NOT_VERIFIED' }}"
+          echo "COSIGN_TUF_ARTIFACT_KEY_BINDING=${{ steps.tuf.outputs.tuf_key_binding || 'NOT_ESTABLISHED' }}"
+          echo "SIGSTORE_TUF_TARGET_BYTES=${{ steps.tuf.outputs.tuf_target_bytes || 'NOT_VERIFIED' }}"
           echo "COSIGN_KMS_SIGNATURE=${{ steps.kms.outputs.result || 'NOT_RUN' }}"
           echo "INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED"
           echo "COSIGN_EXECUTION=NOT_RUN"
           echo "COSIGN_KEY_AUTHORITY=NOT_ESTABLISHED"
           echo "Per-runner attestation and out-of-band root-chain reconciliation remain limitations."
-          controls='{"gh":"${{ steps.gh.outputs.ok == 'true' && 'PASS' || 'NOT_RUN' }}","kms":"${{ steps.kms.outputs.result || 'NOT_RUN' }}","tuf":"${{ steps.cosign.outputs.tuf_key_binding == 'AUTHENTICATED' && 'PASS' || 'NOT_ESTABLISHED' }}","dependencies":"${{ steps.cosign.outputs.dependency_security || 'NOT_RUN' }}"}'
+          controls='{"gh":"${{ steps.gh.outputs.ok == 'true' && 'PASS' || 'NOT_RUN' }}","kms":"${{ steps.kms.outputs.result || 'NOT_RUN' }}","tuf":"${{ steps.tuf.outputs.tuf_key_binding == 'AUTHENTICATED' && steps.tuf.outputs.trust_anchor == 'ESTABLISHED' && 'PASS' || 'NOT_ESTABLISHED' }}","dependencies":"${{ steps.cosign.outputs.dependency_security || 'NOT_RUN' }}"}'
           set +e
           python3 scripts/route_b_controls.py --final "$controls"
           final_rc=$?
