@@ -21,6 +21,13 @@ from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from pathlib import Path
 
+try:
+    from scripts.openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from scripts.openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
+except ModuleNotFoundError:  # Direct ``python scripts/openssl_trust_bridge.py`` execution.
+    from openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
+
 
 DEBIAN_BASE = "https://deb.debian.org/debian"
 DEBIAN_FTP_KEYS = "https://ftp-master.debian.org/keys"
@@ -41,6 +48,16 @@ class EvidenceBlocked(RuntimeError):
 
 def sha256_bytes(data: bytes) -> str:
     return sha256(data).hexdigest()
+
+
+def write_sha256_manifest(evidence: Path) -> int:
+    """Hash every finalized evidence file exactly once, excluding the manifest itself."""
+    files = sorted(path for path in evidence.rglob("*") if path.is_file() and path.name != "SHA256SUMS")
+    manifest = evidence / "SHA256SUMS"
+    manifest.write_text("".join(
+        f"{sha256(path.read_bytes()).hexdigest()}  ./{path.relative_to(evidence).as_posix()}\n"
+        for path in files), encoding="utf-8")
+    return len(files)
 
 
 def cleartext_body(data: bytes) -> str:
@@ -106,6 +123,34 @@ def select_package(entries: list[dict[str, str]], name: str, version: str, arch:
     if not re.fullmatch(r"[0-9a-fA-F]{64}", item.get("SHA256", "")) or not item.get("Filename"):
         raise EvidenceBlocked(f"incomplete authenticated package record for {name}")
     return item
+
+
+def pinned_signing_key_status(colon_listing: str, fingerprint: str) -> dict[str, str]:
+    current: dict[str, str] | None = None
+    for line in colon_listing.splitlines():
+        fields = line.split(":")
+        if fields[0] == "pub":
+            current = {"validity": fields[1], "bits": fields[2], "algorithm": fields[3],
+                       "created": fields[5], "expires": fields[6],
+                       "capabilities": fields[11] if len(fields) > 11 else ""}
+        elif fields[0] in {"sub", "sec"}:
+            current = None
+        elif fields[0] == "fpr" and current is not None and len(fields) > 9 and fields[9].upper() == fingerprint:
+            try:
+                expires = int(current["expires"]) if current["expires"] else 0
+                bits = int(current["bits"])
+            except ValueError as exc:
+                raise EvidenceBlocked("pinned Debian signing key metadata is malformed") from exc
+            algorithm_ok = (current["algorithm"] == "1" and bits >= 3072) or (current["algorithm"] == "22" and bits >= 255)
+            if current["validity"] in {"r", "e", "d"} or (expires and expires <= int(datetime.now(timezone.utc).timestamp())):
+                raise EvidenceBlocked("pinned Debian signing key is revoked, disabled, or expired")
+            if not algorithm_ok or "s" not in current["capabilities"].lower():
+                raise EvidenceBlocked("pinned Debian signing key algorithm, size, or usage is unacceptable")
+            return {"fingerprint": fingerprint, "validity": current["validity"], "bits": current["bits"],
+                    "algorithm": current["algorithm"], "created": current["created"],
+                    "expires": current["expires"] or "NO_EXPIRY", "capabilities": current["capabilities"],
+                    "revocation_status": "NOT_REVOKED_IN_FETCHED_KEYRING; EXTERNAL_STATUS_NOT_ESTABLISHED"}
+    raise EvidenceBlocked("pinned Debian signing fingerprint is not a primary key in fetched key material")
 
 
 def fetch(url: str, target: Path) -> bytes:
@@ -260,15 +305,24 @@ def main() -> int:
             raise EvidenceBlocked("could not export pinned Debian public keys")
         keyring.write_bytes(exported.stdout)
         key_info = run_checked(["gpg", "--batch", "--no-tty", "--homedir", str(home), "--with-colons", "--fingerprint", "--list-keys"], evidence / "debian-key-identities.txt", env=env)
-        for fpr in (DEBIAN_ARCHIVE_FPR, DEBIAN_STABLE_FPR):
-            if fpr not in key_info:
-                raise EvidenceBlocked(f"Debian key fingerprint mismatch: {fpr}")
+        debian_key_status = [pinned_signing_key_status(key_info, fpr)
+                             for fpr in (DEBIAN_ARCHIVE_FPR, DEBIAN_STABLE_FPR)]
+        (evidence / "debian-key-lifecycle.txt").write_text(
+            "\n".join("\n".join(f"{key.upper()}={value}" for key, value in item.items())
+                      for item in debian_key_status) + "\n", encoding="utf-8")
         (evidence / "trust-anchor-pins.txt").write_text(
             f"DEBIAN_ARCHIVE_FINGERPRINT={DEBIAN_ARCHIVE_FPR}\nDEBIAN_STABLE_FINGERPRINT={DEBIAN_STABLE_FPR}\n"
             f"DEBIAN_ARCHIVE_KEY_SHA256={DEBIAN_ARCHIVE_KEY_SHA256}\n"
             "FINGERPRINT_SOURCE=https://ftp-master.debian.org/keys.html\n"
             "ARCHIVE_KEY_SHA256_SOURCE=https://lists.debian.org/debian-devel-announce/2025/04/msg00001.html\n",
             encoding="utf-8")
+        (evidence / "debian-root-acceptance-gap.txt").write_text(
+            "DEBIAN_INDEPENDENT_TRUST_ANCHOR=NOT_ESTABLISHED\n"
+            "CURRENT_TECHNICAL_BASIS=PINNED_DEBIAN_ARCHIVE_AND_STABLE_RELEASE_FINGERPRINTS; VALID_SIGNATURES; FINITE_METADATA_AGE_POLICY\n"
+            "MISSING=INDEPENDENTLY_AUTHENTICATED_KEY_AUTHORITY_AND_LIFECYCLE_EVIDENCE\n"
+            "MISSING=INDEPENDENT_AUTHENTICATION_OF_THE_INITIAL_FINGERPRINT_PINS\n"
+            "REQUIRED_ACTION=OWNER_OR_INDEPENDENT_REVIEWER_VALIDATES_THE_PINNED_FINGERPRINTS_AND_KEY_LIFECYCLE_FROM_A_SEPARATELY_TRUSTED_CHANNEL\n"
+            "NO_AUTOMATIC_TRUST_ACCEPTANCE=TRUE\n", encoding="utf-8")
         debian_url = f"{DEBIAN_BASE}/dists/trixie/InRelease"
         (evidence / "debian-freshness-policy.txt").write_text(
             f"VALID_UNTIL_REQUIRED=NO\nMAX_AGE_HOURS={DEBIAN_TRIXIE_MAX_AGE_HOURS}\n"
@@ -344,7 +398,7 @@ def main() -> int:
         for base, suite in ubuntu_suites:
             rel_url = f"{base}/dists/{suite}/InRelease"
             _, release = verify_release(rel_url, pinned_ubuntu_ring, (UBUNTU_ARCHIVE_FPR,), evidence,
-                                        f"ubuntu-{suite}", suite, "noble", None if suite == "noble" else 24)
+                                        f"ubuntu-{suite}", suite, "noble", DEBIAN_TRIXIE_MAX_AGE_HOURS)
             if "main/binary-amd64/Packages.xz" not in release_sha256_entries(release):
                 raise EvidenceBlocked(f"Ubuntu {suite} Release identity/index path is not as expected")
             index_path = "main/binary-amd64/Packages.xz"
@@ -370,6 +424,7 @@ def main() -> int:
             requested[name] = records[0]
         if requested["openssl"]["Version"] != requested["libssl3t64"]["Version"]:
             raise EvidenceBlocked("OpenSSL and libssl package versions do not match")
+        requested_debs: dict[str, Path] = {}
         for name, entry in requested.items():
             deb = work / Path(entry["Filename"]).name
             data = fetch(f"{UBUNTU_SECURITY}/{entry['Filename']}", deb)
@@ -378,15 +433,173 @@ def main() -> int:
                 raise EvidenceBlocked(f"Ubuntu {name} package SHA256 mismatch")
             (evidence / f"ubuntu-{name}.sha256").write_text(
                 f"PACKAGE={name}\nVERSION={entry['Version']}\nARCH={entry['Architecture']}\nEXPECTED={entry['SHA256']}\nACTUAL={actual}\nMATCH=TRUE\nSOURCE=ubuntu-noble-security-signed-Packages-index\n", encoding="utf-8")
-            extract_package(deb, work / "ubuntu-packages", name, entry["Version"], "amd64", evidence, f"ubuntu-{name}")
-        (evidence / "patched-package-versions.txt").write_text(
-            f"OPENSSL={requested['openssl']['Version']}\nLIBSSL3T64={requested['libssl3t64']['Version']}\nMINIMUM={OPENSSL_MIN_VERSION}\n", encoding="utf-8")
+            # Direct packages are authenticated here; all packages are extracted
+            # together only after the complete package-level dependency graph is
+            # selected from authenticated Ubuntu indexes.
+            requested_debs[name] = deb
+
+        closure = select_dependency_graph(roots=list(requested.values()), indexes=ubuntu_indexes,
+                                          compare=compare_debian_versions)
+        suite_base = {"noble-security": UBUNTU_SECURITY, "noble-updates": UBUNTU_BASE,
+                      "noble": UBUNTU_BASE}
+        runtime_root = work / "runtime-root"
+        runtime_root.mkdir()
+        file_owners: dict[str, tuple[str, str, str]] = {}
+        runtime_inventory: list[dict[str, str]] = []
+        symlink_inventory: list[dict[str, str]] = []
+        dependency_rows: list[str] = []
+        for name, entry, suite in closure:
+            deb = requested_debs.get(name)
+            if deb is None:
+                deb = work / (name + ".deb")
+                data = fetch(f"{suite_base[suite]}/{entry['Filename']}", deb)
+                actual = sha256_bytes(data)
+                if actual != entry["SHA256"].lower():
+                    raise EvidenceBlocked("runtime package SHA256 mismatch: " + name)
+            elif sha256_bytes(deb.read_bytes()) != entry["SHA256"].lower():
+                raise EvidenceBlocked("direct runtime package SHA256 mismatch: " + name)
+            (evidence / f"runtime-package-{name}.sha256").write_text(
+                f"PACKAGE={name}\nVERSION={entry['Version']}\nARCH={entry['Architecture']}\nSUITE={suite}\n"
+                f"EXPECTED={entry['SHA256'].lower()}\nACTUAL={sha256_bytes(deb.read_bytes())}\nMATCH=TRUE\n",
+                encoding="utf-8")
+            extract_package(deb, runtime_root, name, entry["Version"], entry["Architecture"],
+                            evidence, f"runtime-package-{name}")
+            for path in runtime_root.rglob("*"):
+                rel = path.relative_to(runtime_root).as_posix()
+                if path.is_symlink():
+                    digest = "SYMLINK:" + os.readlink(path)
+                    old = file_owners.get(rel)
+                    if old and old[2] != digest:
+                        raise EvidenceBlocked("runtime package symlink collision: " + rel)
+                    if not old:
+                        file_owners[rel] = (name, entry["Version"], digest)
+                    continue
+                if not path.is_file():
+                    continue
+                digest = sha256(path.read_bytes()).hexdigest()
+                old = file_owners.get(rel)
+                if old and old[2] != digest:
+                    raise EvidenceBlocked("runtime package file collision with different content: " + rel)
+                if not old:
+                    file_owners[rel] = (name, entry["Version"], digest)
+            dependency_rows.append(f"PACKAGE={name}\nVERSION={entry['Version']}\nARCH={entry['Architecture']}\nSUITE={suite}\n"
+                                   f"SOURCE_PACKAGE={entry.get('Source', name)}\nDEPENDENCY_PARENT={entry.get('_Dependency-Parents', 'UNKNOWN')}\n"
+                                   f"DEPENDS={entry.get('Depends', '')}\n"
+                                   f"PRE_DEPENDS={entry.get('Pre-Depends', '')}\nSHA256={entry['SHA256'].lower()}\n")
+        for rel, (owner, version, digest) in sorted(file_owners.items()):
+            row = {"path": rel, "package": owner, "version": version, "sha256": digest}
+            if digest.startswith("SYMLINK:"):
+                symlink_inventory.append(row)
+            else:
+                runtime_inventory.append(row)
+        (evidence / "runtime-package-graph.txt").write_text("\n".join(dependency_rows), encoding="utf-8")
+        (evidence / "runtime-file-inventory.txt").write_text(
+            "\n".join("\t".join(row[k] for k in ("path", "package", "version", "sha256"))
+                      for row in runtime_inventory) + "\n", encoding="utf-8")
+        (evidence / "runtime-symlink-inventory.txt").write_text(
+            "\n".join("\t".join(row[k] for k in ("path", "package", "version", "sha256"))
+                      for row in symlink_inventory) + ("\n" if symlink_inventory else "NONE_FOUND\n"),
+            encoding="utf-8")
+        runtime_files = [RuntimeFile(runtime_root / row["path"], row["package"], row["version"],
+                                     row["sha256"], True) for row in runtime_inventory]
+        openssl_path = runtime_root / "usr/bin/openssl"
+        expected_interpreter = "/lib64/ld-linux-x86-64.so.2"
+        executable_info = inspect_elf(openssl_path)
+        if executable_info.interpreter != expected_interpreter:
+            raise RuntimeBlocked("unexpected OpenSSL PT_INTERP")
+        graph = resolve_static_graph(root=runtime_root, executable=openssl_path,
+                                     interpreter=expected_interpreter,
+                                     library_dirs=("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
+                                     files=runtime_files)
+        (evidence / "runtime-elf-graph.txt").write_text(
+            "\n".join("\t".join(row[k] for k in ("path", "package", "version", "sha256", "elf_class", "machine", "interpreter", "needed"))
+                      for row in graph) + "\n", encoding="utf-8")
+        provider_files = [row for row in runtime_inventory if "/ossl-modules/" in "/" + row["path"]]
+        (evidence / "openssl-provider-inventory.txt").write_text(
+            "\n".join(f"{row['path']}\t{row['package']}\t{row['version']}\t{row['sha256']}" for row in provider_files)
+            + ("\n" if provider_files else "NONE_FOUND\n"), encoding="utf-8")
+        (evidence / "openssl-runtime-policy.txt").write_text(
+            "CANDIDATE_EXECUTION=NOT_RUN; VERIFIER_GATE_REQUIRED\n"
+            "LD_PRELOAD=UNSET\nLD_AUDIT=UNSET\nOPENSSL_ENGINES=UNSET\n"
+            "LD_LIBRARY_PATH=STAGED_/lib/x86_64-linux-gnu:STAGED_/usr/lib/x86_64-linux-gnu\n"
+            "ELF_RPATH_RUNPATH=REJECTED\n"
+            f"EXPECTED_PT_INTERP={expected_interpreter}\n"
+            "OPENSSL_CONF=NOT_ACCEPTED_UNTIL_CONFIGURATION_BINDING_PASS\n"
+            "OPENSSL_MODULES=NOT_ACCEPTED_UNTIL_PROVIDER_BINDING_PASS\n"
+            "ACTUAL_RUNTIME_BINDING=NOT_RUN\n", encoding="utf-8")
+        statuses["RUNTIME_PACKAGE_COUNT"] = str(len(closure))
+        statuses["PACKAGE_FILE_COUNT"] = str(len(runtime_inventory) + len(symlink_inventory))
+        statuses["RUNTIME_FILE_COUNT"] = str(len(graph))
+        statuses["RUNTIME_DEPENDENCY_GRAPH"] = "AVAILABLE"
+        statuses["RUNTIME_PACKAGE_AUTHENTICITY"] = "PASS_WITH_PINNED_UBUNTU_ARCHIVE_CHAIN"
+        statuses["ELF_RESOLUTION"] = "PASS_STATIC_METADATA_ONLY"
+        statuses["PROVIDER_AUTHENTICITY"] = "PASS_PACKAGE_AUTHENTICATED_INVENTORY; ACTUAL_PROVIDER_BINDING_NOT_RUN"
         statuses["PATCHED_PACKAGES_HASH_VERIFICATION"] = "PASS"
         statuses["PATCHED_OPENSSL_VERSION"] = requested["openssl"]["Version"]
         statuses["PATCHED_LIBSSL_VERSION"] = requested["libssl3t64"]["Version"]
-        statuses["OPENSSL_RUNTIME_CLOSURE"] = "BLOCKED_PENDING_TRANSITIVE_DEPENDENCY_AUTHENTICATION_AND_STATIC_RESOLUTION"
-        statuses["OPENSSL_ADVISORY_CLEARANCE"] = "BLOCKED_PENDING_CURRENT_OVAL_AND_RUNTIME_APPLICABILITY_RECONCILIATION"
-        statuses["OPENSSL_VERIFIER_TRUST"] = "BLOCKED"
+        (evidence / "patched-package-versions.txt").write_text(
+            f"OPENSSL={requested['openssl']['Version']}\nLIBSSL3T64={requested['libssl3t64']['Version']}\nMINIMUM={OPENSSL_MIN_VERSION}\n",
+            encoding="utf-8")
+        statuses["CONFIGURATION_BINDING"] = "BLOCKED_PENDING_AUTHENTICATED_CONFIG_AND_CONTROLLED_RUNTIME_BINDING"
+        statuses["OPENSSL_RUNTIME_CLOSURE"] = "BLOCKED_PENDING_ACTUAL_CONTROLLED_RUNTIME_BINDING"
+        config_candidates = [runtime_root / "etc/ssl/openssl.cnf", runtime_root / "usr/lib/ssl/openssl.cnf"]
+        config_path = next((p for p in config_candidates if p.exists()), None)
+        if config_path is None:
+            statuses["CONFIGURATION_BINDING"] = "BLOCKED_CONFIGURATION_ABSENT"
+        else:
+            config_resolved = config_path.resolve(strict=True)
+            config_rel = config_resolved.relative_to(runtime_root).as_posix()
+            config_owner = file_owners.get(config_rel)
+            try:
+                verify_configuration(config_resolved, runtime_root,
+                                     config_owner[2] if config_owner else "",
+                                     bool(config_owner and not config_owner[2].startswith("SYMLINK:")))
+                statuses["CONFIGURATION_BINDING"] = "PASS_STATIC_PACKAGE_AUTHENTICATED; CONTROLLED_RUNTIME_BINDING_NOT_RUN"
+            except Exception as exc:
+                statuses["CONFIGURATION_BINDING"] = "BLOCKED_" + type(exc).__name__.upper()
+                (evidence / "openssl-configuration-blocker.txt").write_text(
+                    f"BLOCKER_TYPE={type(exc).__name__}\n", encoding="utf-8")
+
+        # Official Canonical OVAL feeds are collected and freshness/hash-bound,
+        # but their criteria are not interpreted by this project code. The gate
+        # remains blocked until an independently accepted full-semantics SCAP
+        # evaluator provides results bound to this exact inventory and datasets.
+        oval_records: dict[str, DatasetRecord] = {}
+        for name, url in (("cve", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2"),
+                          ("usn", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2")):
+            dataset_path = work / f"noble-{name}.oval.xml.bz2"
+            raw = fetch(url, dataset_path)
+            import bz2
+            import xml.etree.ElementTree as ET
+            xml_data = bz2.decompress(raw)
+            root_xml = ET.fromstring(xml_data)
+            generated = root_xml.attrib.get("timestamp", "")
+            retrieved = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            record = DatasetRecord(url, retrieved, generated, sha256_bytes(raw),
+                                   "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
+            freshness = dataset_status(record, now=datetime.now(timezone.utc),
+                                       max_age=timedelta(hours=24))
+            oval_records[name] = record
+            (evidence / f"ubuntu-noble-{name}-oval.txt").write_text(
+                f"SOURCE_URL={url}\nRETRIEVED_UTC={retrieved}\nGENERATION_UTC={generated}\n"
+                f"SHA256={record.sha256}\nFRESHNESS={freshness}\n"
+                "AUTHENTICATION=HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE\n"
+                "CRITERIA_EVALUATION=NOT_RUN; NO_INDEPENDENTLY_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR\n",
+                encoding="utf-8")
+        require_dataset_set(oval_records, {"cve", "usn"})
+        statuses["CVE_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
+        statuses["USN_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
+        statuses["UNRESOLVED_APPLICABLE_ADVISORIES"] = "UNKNOWN"
+        statuses["OPENSSL_ADVISORY_CLEARANCE"] = "BLOCKED"
+        statuses["INDEPENDENT_TRUST_ANCHOR"] = "NOT_ESTABLISHED"
+        statuses["OPENSSL_VERIFIER_TRUST"] = verifier_gate(
+            package_authenticity="PASS" if statuses.get("PATCHED_PACKAGES_HASH_VERIFICATION") == "PASS" else "BLOCKED",
+            runtime_closure=statuses.get("OPENSSL_RUNTIME_CLOSURE", "BLOCKED"),
+            advisory_clearance=statuses.get("OPENSSL_ADVISORY_CLEARANCE", "BLOCKED"),
+            independent_trust_anchor=statuses.get("INDEPENDENT_TRUST_ANCHOR", "NOT_ESTABLISHED"))
+        statuses.setdefault("OPENSSL_RUNTIME_CLOSURE", "NOT_ESTABLISHED")
+        statuses.setdefault("OPENSSL_ADVISORY_CLEARANCE", "NOT_ESTABLISHED")
+        statuses.setdefault("OPENSSL_VERIFIER_TRUST", "BLOCKED")
     except Exception as exc:  # Evidence is still uploaded with an explicit blocker.
         error = f"{type(exc).__name__}: {exc}"
         statuses.setdefault("DEBIAN_TRUST_ANCHOR", "NOT_ESTABLISHED")
@@ -408,10 +621,6 @@ def main() -> int:
         (evidence / "trust-gate-status.txt").write_text(
             "\n".join(f"{key}={value}" for key, value in sorted(statuses.items())) +
             (f"\nBLOCKER={error}" if error else "") + "\n", encoding="utf-8")
-        files = sorted(p for p in evidence.rglob("*") if p.is_file() and p.name != "SHA256SUMS")
-        (evidence / "SHA256SUMS").write_text(
-            "".join(f"{sha256(p.read_bytes()).hexdigest()}  ./{p.relative_to(evidence).as_posix()}\n" for p in files),
-            encoding="utf-8")
         runner_keyring = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
         if runner_keyring.is_file():
             runner_keys = run_checked(["gpg", "--batch", "--no-tty", "--show-keys", "--with-colons", "--fingerprint", str(runner_keyring)], evidence / "runner-ubuntu-keyring-identities.txt")
@@ -422,6 +631,8 @@ def main() -> int:
                 "AUTHORITY_USE=COMPARISON_ONLY_NOT_TRUST_ANCHOR\n", encoding="utf-8")
         else:
             (evidence / "runner-keyring-comparison.txt").write_text("RUNNER_KEYRING=UNAVAILABLE\nAUTHORITY_USE=NOT_USED\n", encoding="utf-8")
+        # Build the manifest only after every evidence file is final.
+        write_sha256_manifest(evidence)
         if work.exists():
             shutil.rmtree(work)
     return 1 if error or statuses.get("OPENSSL_VERIFIER_TRUST") != "PASS" else 0

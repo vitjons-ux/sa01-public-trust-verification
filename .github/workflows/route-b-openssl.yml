@@ -14,11 +14,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout pinned source without credentials
+        id: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Run OpenSSL runtime and advisory gate regression tests
+        id: regression
+        run: python3 -m unittest discover -v
       - name: Acquire Debian-pinned Ubuntu keyring and patched packages
         id: evidence
+        if: always() && steps.checkout.outcome == 'success'
         shell: bash
         run: python3 scripts/openssl_trust_bridge.py --evidence "$RUNNER_TEMP/openssl-evidence"
       - name: Upload filtered OpenSSL evidence

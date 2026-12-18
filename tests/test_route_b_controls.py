@@ -1,10 +1,19 @@
 import json
+import hashlib
 import lzma
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from scripts.route_b_controls import GateBlocked, final_status, kms_status, parse_osv_batch, security_status
 from scripts.openssl_trust_bridge import (DEBIAN_TRIXIE_MAX_AGE_HOURS, EvidenceBlocked, cleartext_body, package_stanzas,
-                                          release_sha256_entries, select_package, validate_gpgv_status)
+                                          release_sha256_entries, select_package, validate_gpgv_status,
+                                          write_sha256_manifest, pinned_signing_key_status)
+from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, dependency_clauses,
+                                     resolve_static_graph, select_dependency_graph)
+from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status,
+                                      require_dataset_set, validate_evaluator_result, verifier_gate)
 
 
 def payload(n=1):
@@ -158,6 +167,202 @@ class RouteBControls(unittest.TestCase):
         output = f"[GNUPG:] VALIDSIG {'C' * 40} 2026-01-01 1 0 4 0 1 8 01 {fpr}\n"
         with self.assertRaises(EvidenceBlocked):
             validate_gpgv_status(output, 0, (fpr, "B" * 40))
+
+
+class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
+    def test_manifest_covers_files_created_after_status_collection(self):
+        tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name)
+        (root / "trust-gate-status.txt").write_text("BLOCKED\n", encoding="utf-8")
+        (root / "runner-keyring-comparison.txt").write_text("comparison only\n", encoding="utf-8")
+        try:
+            self.assertEqual(write_sha256_manifest(root), 2)
+            rows = (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("./runner-keyring-comparison.txt", "\n".join(rows))
+            self.assertIn("./trust-gate-status.txt", "\n".join(rows))
+        finally: tmp.cleanup()
+
+    def test_debian_signing_key_primary_fingerprint_and_usage_are_checked(self):
+        fpr = "A" * 40
+        pub = ":".join(["pub", "-", "4096", "1", "KEYID", "1700000000", "", "", "", "", "", "scSC"])
+        listing = f"{pub}:\nfpr:::::::::{fpr}:\n"
+        status = pinned_signing_key_status(listing, fpr)
+        self.assertEqual((status["fingerprint"], status["bits"], status["algorithm"]), (fpr, "4096", "1"))
+
+    def test_expired_debian_signing_key_blocks(self):
+        fpr = "A" * 40
+        expired = str(int(datetime.now(timezone.utc).timestamp()) - 60)
+        pub = ":".join(["pub", "e", "4096", "1", "KEYID", "1600000000", expired, "", "", "", "", "scSC"])
+        listing = f"{pub}:\nfpr:::::::::{fpr}:\n"
+        with self.assertRaises(EvidenceBlocked):
+            pinned_signing_key_status(listing, fpr)
+
+    def _runtime_fixture(self, *, include_lib=True, info_overrides=None, bad_hash=False, unauth_lib=False):
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        files = {}
+        for rel, content, package in (("usr/bin/openssl", b"elf-executable", "openssl"),
+                                      ("lib64/ld-linux-x86-64.so.2", b"elf-loader", "libc6"),
+                                      ("lib/x86_64-linux-gnu/libc.so.6", b"elf-libc", "libc6")):
+            if rel.endswith("libc.so.6") and not include_lib:
+                continue
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            if bad_hash and rel.endswith("libc.so.6"):
+                digest = "0" * 64
+            files[path] = RuntimeFile(path, package, "1.0", digest,
+                                      not (unauth_lib and rel.endswith("libc.so.6")))
+        def inspect(path):
+            name = path.name
+            if name == "openssl":
+                return (info_overrides or {}).get("openssl", ElfInfo("ELF64", "Advanced Micro Devices X86-64",
+                        "/lib64/ld-linux-x86-64.so.2", ("libc.so.6",), (), ()))
+            return (info_overrides or {}).get(name, ElfInfo("ELF64", "Advanced Micro Devices X86-64", None, (), (), ()))
+        return tmp, root, list(files.values()), inspect
+
+    def test_runtime_missing_transitive_library_blocks(self):
+        tmp, root, files, inspect = self._runtime_fixture(include_lib=False)
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl",
+                    interpreter="/lib64/ld-linux-x86-64.so.2", library_dirs=("/lib/x86_64-linux-gnu",),
+                    files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_runtime_wrong_elf_architecture_blocks(self):
+        bad = ElfInfo("ELF64", "AArch64", "/lib64/ld-linux-x86-64.so.2", ("libc.so.6",), (), ())
+        tmp, root, files, inspect = self._runtime_fixture(info_overrides={"openssl": bad})
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl", interpreter="/lib64/ld-linux-x86-64.so.2",
+                    library_dirs=("/lib/x86_64-linux-gnu",), files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_runtime_unexpected_interpreter_blocks(self):
+        bad = ElfInfo("ELF64", "Advanced Micro Devices X86-64", "/tmp/ld.so", ("libc.so.6",), (), ())
+        tmp, root, files, inspect = self._runtime_fixture(info_overrides={"openssl": bad})
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl", interpreter="/lib64/ld-linux-x86-64.so.2",
+                    library_dirs=("/lib/x86_64-linux-gnu",), files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_runtime_library_hash_mismatch_blocks(self):
+        tmp, root, files, inspect = self._runtime_fixture(bad_hash=True)
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl", interpreter="/lib64/ld-linux-x86-64.so.2",
+                    library_dirs=("/lib/x86_64-linux-gnu",), files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_runtime_unauthenticated_provider_blocks(self):
+        tmp, root, files, inspect = self._runtime_fixture(unauth_lib=True)
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl", interpreter="/lib64/ld-linux-x86-64.so.2",
+                    library_dirs=("/lib/x86_64-linux-gnu",), files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_runtime_unexpected_library_search_path_blocks(self):
+        bad = ElfInfo("ELF64", "Advanced Micro Devices X86-64", "/lib64/ld-linux-x86-64.so.2",
+                      ("libc.so.6",), ("/tmp/untrusted",), ())
+        tmp, root, files, inspect = self._runtime_fixture(info_overrides={"openssl": bad})
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                resolve_static_graph(root=root, executable=root / "usr/bin/openssl", interpreter="/lib64/ld-linux-x86-64.so.2",
+                    library_dirs=("/lib/x86_64-linux-gnu",), files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_untrusted_openssl_configuration_blocks(self):
+        tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name); conf = root / "etc/ssl/openssl.cnf"
+        conf.parent.mkdir(parents=True); conf.write_text("# controlled\n", encoding="utf-8")
+        try:
+            from scripts.openssl_runtime import verify_configuration
+            with self.assertRaises(RuntimeBlocked):
+                verify_configuration(conf, root, hashlib.sha256(conf.read_bytes()).hexdigest(), False)
+        finally: tmp.cleanup()
+
+    def test_dependency_parser_rejects_architecture_conditions(self):
+        with self.assertRaises(RuntimeBlocked):
+            dependency_clauses("libc6 [arm64]")
+
+    def test_runtime_package_graph_resolves_authenticated_exact_dependencies(self):
+        root = {"Package": "openssl", "Version": "1.0", "Architecture": "amd64",
+                "Filename": "pool/openssl.deb", "SHA256": "a" * 64,
+                "Depends": "libc6 (>= 1.0), libssl3t64 (>= 1.0)"}
+        libc = {"Package": "libc6", "Version": "2.0", "Architecture": "amd64",
+                "Filename": "pool/libc.deb", "SHA256": "b" * 64, "Depends": ""}
+        ssl = {"Package": "libssl3t64", "Version": "2.0", "Architecture": "amd64",
+               "Filename": "pool/ssl.deb", "SHA256": "c" * 64, "Depends": "libc6 (>= 1.0)"}
+        def compare(left, right):
+            return (left > right) - (left < right)
+        graph = select_dependency_graph(roots=[root], indexes={"noble-security": [root, libc, ssl]}, compare=compare)
+        self.assertEqual({name for name, _, _ in graph}, {"openssl", "libc6", "libssl3t64"})
+        self.assertIn("openssl", next(record for name, record, _ in graph if name == "libc6")["_Dependency-Parents"])
+
+    def test_runtime_package_graph_missing_dependency_blocks(self):
+        root = {"Package": "openssl", "Version": "1.0", "Architecture": "amd64",
+                "Filename": "pool/openssl.deb", "SHA256": "a" * 64, "Depends": "missing-runtime-lib"}
+        with self.assertRaises(RuntimeBlocked):
+            select_dependency_graph(roots=[root], indexes={"noble-security": [root]},
+                                    compare=lambda left, right: (left > right) - (left < right))
+
+    def test_missing_advisory_evaluator_result_blocks(self):
+        with self.assertRaises(AdvisoryBlocked):
+            validate_evaluator_result(None, dataset_hashes={"a" * 64}, inventory={("openssl", "1", "amd64")},
+                                      accepted_evaluator_sha256=None)
+
+    def test_stale_oval_dataset_blocks(self):
+        now = datetime.now(timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2", (now - timedelta(days=2)).isoformat(),
+            (now - timedelta(days=2)).isoformat(), "a" * 64, "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
+        with self.assertRaises(AdvisoryBlocked):
+            dataset_status(record, now=now, max_age=timedelta(hours=24))
+
+    def test_missing_required_oval_dataset_blocks(self):
+        with self.assertRaises(AdvisoryBlocked):
+            require_dataset_set({"cve": DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2", "2026-12-18T00:00:00Z",
+                "2026-12-18T00:00:00Z", "a" * 64, "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")}, {"cve", "usn"})
+
+    def test_unresolved_applicable_advisory_blocks(self):
+        inventory = {("openssl", "1", "amd64")}
+        result = {"evaluator_sha256": "b" * 64, "dataset_sha256s": ["a" * 64],
+            "evaluated_inventory": [{"package": "openssl", "version": "1", "architecture": "amd64", "status": "affected"}],
+            "incomplete_definitions": 0, "unsupported_tests": 0, "unknown_results": 0,
+            "unresolved_applicable_advisories": 1}
+        with self.assertRaises(AdvisoryBlocked):
+            validate_evaluator_result(result, dataset_hashes={"a" * 64}, inventory=inventory,
+                                      accepted_evaluator_sha256="b" * 64)
+
+    def test_incomplete_oval_evaluation_blocks(self):
+        result = {"evaluator_sha256": "b" * 64, "dataset_sha256s": ["a" * 64],
+            "evaluated_inventory": [{"package": "openssl", "version": "1", "architecture": "amd64", "status": "not_affected"}],
+            "incomplete_definitions": 2, "unsupported_tests": 0, "unknown_results": 0,
+            "unresolved_applicable_advisories": 0}
+        with self.assertRaises(AdvisoryBlocked):
+            validate_evaluator_result(result, dataset_hashes={"a" * 64}, inventory={("openssl", "1", "amd64")},
+                                      accepted_evaluator_sha256="b" * 64)
+
+    def test_complete_evaluator_result_covers_inventory_and_advisories(self):
+        result = {"evaluator_sha256": "b" * 64, "dataset_sha256s": ["a" * 64],
+            "evaluated_inventory": [{"package": "openssl", "version": "1", "architecture": "amd64", "status": "not_affected"}],
+            "incomplete_definitions": 0, "unsupported_tests": 0, "unknown_results": 0,
+            "unresolved_applicable_advisories": 0,
+            "advisory_records": [{"advisory_id": "USN-1", "package": "openssl", "actual_version": "1",
+                "fixed_version": "1", "ubuntu_status": "fixed", "kms_operation_applicability": "not_applicable",
+                "evidence": "matched exact package", "disposition": "RESOLVED_NOT_APPLICABLE"}]}
+        self.assertEqual(validate_evaluator_result(result, dataset_hashes={"a" * 64},
+            inventory={("openssl", "1", "amd64")}, accepted_evaluator_sha256="b" * 64), "PASS")
+
+    def test_missing_independent_root_authority_blocks_verifier(self):
+        self.assertEqual(verifier_gate(package_authenticity="PASS", runtime_closure="PASS",
+            advisory_clearance="PASS", independent_trust_anchor="NOT_ESTABLISHED"), "BLOCKED")
+
+    def test_all_required_verifier_gates_pass(self):
+        self.assertEqual(verifier_gate(package_authenticity="PASS", runtime_closure="PASS",
+            advisory_clearance="PASS", independent_trust_anchor="PASS"), "PASS")
 
     def test_bad_gpgv_signature_blocks_even_with_pinned_signatures(self):
         fprs = ("A" * 40, "B" * 40)
