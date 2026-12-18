@@ -23,13 +23,15 @@ from hashlib import sha256
 from pathlib import Path
 
 try:
-    from scripts.openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from scripts.openssl_advisory import (DatasetRecord, dataset_status, oval_generator_timestamp,
+                                          require_dataset_set, verifier_gate)
     from scripts.openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
     from scripts.openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
                                          materialize_authenticated_directory_symlink,
                                          resolve_static_graph, select_dependency_graph, verify_configuration)
 except ModuleNotFoundError:  # Direct ``python scripts/openssl_trust_bridge.py`` execution.
-    from openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from openssl_advisory import (DatasetRecord, dataset_status, oval_generator_timestamp,
+                                  require_dataset_set, verifier_gate)
     from openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
     from openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
                                  materialize_authenticated_directory_symlink,
@@ -699,10 +701,8 @@ def main() -> int:
             dataset_path = work / f"noble-{name}.oval.xml.bz2"
             raw = fetch(url, dataset_path)
             import bz2
-            import xml.etree.ElementTree as ET
             xml_data = bz2.decompress(raw)
-            root_xml = ET.fromstring(xml_data)
-            generated = root_xml.attrib.get("timestamp", "")
+            generated = oval_generator_timestamp(xml_data)
             retrieved = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             record = DatasetRecord(url, retrieved, generated, sha256_bytes(raw),
                                    "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")

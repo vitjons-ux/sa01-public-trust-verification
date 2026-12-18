@@ -13,7 +13,7 @@ from scripts.openssl_trust_bridge import (DEBIAN_TRIXIE_MAX_AGE_HOURS, EvidenceB
 from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, dependency_clauses,
                                      materialize_authenticated_directory_symlink,
                                      resolve_static_graph, select_dependency_graph)
-from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status,
+from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status, oval_generator_timestamp,
                                       require_dataset_set, validate_evaluator_result, verifier_gate)
 
 
@@ -181,6 +181,20 @@ class RouteBControls(unittest.TestCase):
 
 
 class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
+    def test_oval_generator_timestamp_is_read_from_namespaced_generator(self):
+        xml = (b'<oval_definitions xmlns="urn:oval:test"><generator><timestamp>'
+               b'2026-12-18T06:00:00Z</timestamp></generator></oval_definitions>')
+        self.assertEqual(oval_generator_timestamp(xml), "2026-12-18T06:00:00Z")
+
+    def test_oval_missing_or_ambiguous_generator_timestamp_blocks(self):
+        for xml in (
+            b'<oval_definitions xmlns="urn:oval:test"><generator/></oval_definitions>',
+            b'<oval_definitions xmlns="urn:oval:test"><generator><timestamp>2026-01-01T00:00:00Z</timestamp>'
+            b'<timestamp>2026-01-02T00:00:00Z</timestamp></generator></oval_definitions>',
+        ):
+            with self.subTest(xml=xml), self.assertRaises(AdvisoryBlocked):
+                oval_generator_timestamp(xml)
+
     def test_manifest_covers_files_created_after_status_collection(self):
         tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name)
         (root / "trust-gate-status.txt").write_text("BLOCKED\n", encoding="utf-8")

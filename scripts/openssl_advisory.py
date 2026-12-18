@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import xml.etree.ElementTree as ET
 
 
 class AdvisoryBlocked(ValueError):
@@ -23,6 +24,29 @@ class DatasetRecord:
     generated_utc: str
     sha256: str
     authentication: str
+
+
+def oval_generator_timestamp(document: bytes) -> str:
+    """Return the unique OVAL generator timestamp from a definitions document."""
+    if not isinstance(document, bytes) or not document:
+        raise AdvisoryBlocked("OVAL document is empty or has an invalid type")
+    try:
+        root = ET.fromstring(document)
+    except ET.ParseError as exc:
+        raise AdvisoryBlocked("OVAL document XML is malformed") from exc
+
+    def local_name(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    if local_name(root.tag) != "oval_definitions":
+        raise AdvisoryBlocked("OVAL document root is not oval_definitions")
+    generators = [child for child in root if local_name(child.tag) == "generator"]
+    if len(generators) != 1:
+        raise AdvisoryBlocked("OVAL document must contain exactly one generator")
+    timestamps = [child for child in generators[0] if local_name(child.tag) == "timestamp"]
+    if len(timestamps) != 1 or not (timestamps[0].text or "").strip():
+        raise AdvisoryBlocked("OVAL generator must contain exactly one nonempty timestamp")
+    return timestamps[0].text.strip()
 
 
 def dataset_status(record: DatasetRecord, *, now: datetime, max_age: timedelta) -> str:
