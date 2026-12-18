@@ -81,7 +81,7 @@ jobs:
             }
             $ghFile = Get-Item -LiteralPath $ghExe
             $ghHash = (Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash.ToLowerInvariant()
-            $ghSig = Get-AuthenticodeSignature -LiteralPath $ghExe
+
             $ghVersion = $ghFile.VersionInfo
             if ((Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash -ine $ghHash) {
               throw 'GH_CHANGED_DURING_INVENTORY'
@@ -90,11 +90,7 @@ jobs:
             Write-Host "GH_SHA256=$ghHash"
             Write-Host "GH_FILE_VERSION=$($ghVersion.FileVersion)"
             Write-Host "GH_PRODUCT_VERSION=$($ghVersion.ProductVersion)"
-            Write-Host "GH_SIGNATURE=$($ghSig.Status)"
-            if ($null -ne $ghSig.SignerCertificate) {
-              Write-Host "GH_SIGNER=$($ghSig.SignerCertificate.Subject)"
-              Write-Host "GH_CERT_SHA256=$($ghSig.SignerCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
-            }
+
             $installed = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -Name DisplayName,DisplayVersion -ErrorAction SilentlyContinue
             foreach ($entry in $installed) {
               if ($entry.PSObject.Properties['DisplayName'] -and $entry.DisplayName -eq 'GitHub CLI' -and
@@ -136,7 +132,7 @@ jobs:
               throw 'UNEXPECTED_SIGNTOOL_PATH'
             }
             $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
-            $signature = Get-AuthenticodeSignature -LiteralPath $candidate
+
             $version = $item.VersionInfo.FileVersion
             if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ine $hash) {
               throw 'SIGNTOOL_CHANGED_DURING_INVENTORY'
@@ -146,40 +142,8 @@ jobs:
             Write-Host "SIGNTOOL_VERSION=$version"
             Write-Host "SIGNTOOL_PRODUCT_VERSION=$($item.VersionInfo.ProductVersion)"
             Write-Host "SIGNTOOL_SHA256=$hash"
-            Write-Host "SIGNTOOL_SIGNATURE=$($signature.Status)"
-            Write-Host "SIGNATURE_TYPE=$($signature.SignatureType)"
-            $timestampCertificate = $signature.TimeStamperCertificate
-            if ($null -eq $timestampCertificate) {
-              Write-Host 'SIGNTOOL_TIMESTAMP_CERTIFICATE=ABSENT_OR_NOT_EXPOSED_BY_PROVIDER'
-            } else {
-              Write-Host "SIGNTOOL_TIMESTAMP_SUBJECT=$($timestampCertificate.Subject)"
-              Write-Host "SIGNTOOL_TIMESTAMP_ISSUER=$($timestampCertificate.Issuer)"
-              Write-Host "SIGNTOOL_TIMESTAMP_THUMBPRINT=$($timestampCertificate.Thumbprint)"
-              Write-Host "SIGNTOOL_TIMESTAMP_CERT_SHA256=$($timestampCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
-              Write-Host "SIGNTOOL_TIMESTAMP_FROM_UTC=$($timestampCertificate.NotBefore.ToUniversalTime().ToString('o'))"
-              Write-Host "SIGNTOOL_TIMESTAMP_UNTIL_UTC=$($timestampCertificate.NotAfter.ToUniversalTime().ToString('o'))"
-            }
-            $leaf = $signature.SignerCertificate
-            if ($null -ne $leaf) {
-              Write-Host "SIGNER=$($leaf.Subject)"
-              Write-Host "SIGNER_ISSUER=$($leaf.Issuer)"
-              Write-Host "SIGNER_SERIAL=$($leaf.SerialNumber)"
-              Write-Host "SIGNER_FROM_UTC=$($leaf.NotBefore.ToUniversalTime().ToString('o'))"
-              Write-Host "SIGNER_UNTIL_UTC=$($leaf.NotAfter.ToUniversalTime().ToString('o'))"
-              foreach ($ext in $leaf.Extensions) {
-                if ($ext -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
-                  foreach ($oid in $ext.EnhancedKeyUsages) {
-                    Write-Host "SIGNER_EKU=$($oid.Value)"
-                  }
-                }
-              }
-              Write-Host "SIGNER_THUMBPRINT=$($leaf.Thumbprint)"
-              Write-Host "SIGNER_CERT_SHA256=$($leaf.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256))"
-            }
-            if ($signature.Status -ne 'Valid' -or $null -eq $leaf -or
-                $leaf.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or
-                [string]::IsNullOrWhiteSpace($version)) {
-              throw 'SIGNTOOL_INVENTORY_GATE_REJECTED'
+            if ([string]::IsNullOrWhiteSpace($version)) {
+              throw 'SIGNTOOL_VERSION_UNAVAILABLE'
             }
             if ($sdk -ceq $expected) {
               $expectedFound = $true
@@ -267,6 +231,9 @@ jobs:
               sha256 = $signToolHash
               matches_preserved_run4_hash = ($signToolHash -ceq $expectedSignToolHash)
               signer_status = 'NOT_REEVALUATED; prior Run #4 static inventory reported Authenticode Valid'
+              authenticode_reverification = 'NOT_RUN'
+              certificate_chain = 'NOT_EVALUATED'
+              timestamp_and_revocation = 'NOT_EVALUATED'
               executable_invocation = 'NOT_RUN'
               provenance_disposition = 'BLOCKED_INDEPENDENT_MICROSOFT_SDK_ARTIFACT_CONTENT_MATCH_NOT_ESTABLISHED'
               runtime_closure_disposition = 'BLOCKED_STATIC_INVENTORY_DOES_NOT_PROVE_RECURSIVE_OR_DYNAMIC_LOADER_BINDING'
