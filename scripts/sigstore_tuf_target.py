@@ -19,9 +19,21 @@ class TargetEvidenceError(ValueError):
     """Raised when local target bytes do not match the refreshed TUF record."""
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON keys instead of silently choosing one value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise TargetEvidenceError(f"ambiguous JSON evidence contains duplicate key: {key}")
+        result[key] = value
+    return result
+
+
 def _read_json(path: Path) -> dict:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    except TargetEvidenceError:
+        raise
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise TargetEvidenceError(f"invalid JSON evidence file: {path.name}") from exc
     if not isinstance(value, dict):

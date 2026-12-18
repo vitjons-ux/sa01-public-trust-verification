@@ -3,6 +3,12 @@ name: Route B control validation
 on:
   push:
     branches: [sa01/route-b-validation]
+    paths:
+      - .github/workflows/route-b-validation.yml
+      - scripts/route_b_controls.py
+      - tests/test_route_b_controls.py
+      - scripts/sigstore_tuf_target.py
+      - tests/test_sigstore_tuf_target.py
   workflow_dispatch:
 
 permissions:
@@ -12,17 +18,287 @@ jobs:
   route-b-controls:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      result: ${{ steps.controls.outputs.result }}
+      count: ${{ steps.controls.outputs.count }}
+      passed: ${{ steps.controls.outputs.passed }}
+      failed: ${{ steps.controls.outputs.failed }}
+      skipped: ${{ steps.controls.outputs.skipped }}
     steps:
       - name: Checkout pinned source without credentials
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Validate shared Route B controls
-        run: python3 -m unittest -v tests.test_route_b_controls
+      - name: Run existing Route B control tests
+        id: controls
+        shell: bash
+        run: |
+          set +e
+          python3 -m unittest -v tests.test_route_b_controls 2>&1 | tee "$RUNNER_TEMP/route-b-controls.log"
+          test_rc=${PIPESTATUS[0]}
+          set -e
+          python3 - "$RUNNER_TEMP/route-b-controls.log" "$GITHUB_OUTPUT" "$test_rc" <<'PY'
+          import re,sys
+          log_path,output_path,rc=sys.argv[1:]
+          text=open(log_path,encoding="utf-8",errors="replace").read()
+          run=re.search(r"^Ran ([0-9]+) tests? in ",text,re.M)
+          summary=re.search(r"^(OK(?: \(.*\))?|FAILED \((.*)\))$",text,re.M)
+          count=int(run.group(1)) if run else 0
+          details=summary.group(2) if summary and summary.group(2) else ""
+          if summary and summary.group(1).startswith("OK"):
+              ok_details=re.search(r"\((.*)\)$",summary.group(1))
+              details=ok_details.group(1) if ok_details else ""
+          def number(name):
+              match=re.search(rf"(?:^|, ){name}=([0-9]+)",details)
+              return int(match.group(1)) if match else 0
+          if summary:
+              failed=number("failures")+number("errors")
+              skipped=number("skipped")
+              passed=max(0,count-failed-skipped)
+          else:
+              passed=failed=skipped="UNKNOWN"
+          result="PASS" if rc=="0" and count>0 and failed==0 and skipped==0 and summary and summary.group(1).startswith("OK") else "FAIL"
+          with open(output_path,"a",encoding="utf-8") as out:
+              for key,value in (("result",result),("count",count),("passed",passed),("failed",failed),("skipped",skipped)):
+                  out.write(f"{key}={value}\n")
+          print(f"ROUTE_B_CONTROL_TESTS={result} COUNT={count} PASSED={passed} FAILED={failed} SKIPPED={skipped}")
+          PY
+          if [[ "$test_rc" -ne 0 ]]; then exit "$test_rc"; fi
+          if ! grep -qx 'result=PASS' "$GITHUB_OUTPUT"; then exit 1; fi
       - name: Assert Cosign is never invoked by validation
+        if: always()
+        shell: bash
         run: |
           if grep -R -nE '(^|[[:space:]])cosign([[:space:]]|$)' tests scripts; then
             echo 'COSIGN_EXECUTION_GUARD=FAIL'
             exit 1
           fi
           echo 'COSIGN_EXECUTION_GUARD=PASS'
+
+  tuf-resolver-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      result: ${{ steps.resolver.outputs.result }}
+      count: ${{ steps.resolver.outputs.count }}
+      passed: ${{ steps.resolver.outputs.passed }}
+      failed: ${{ steps.resolver.outputs.failed }}
+      skipped: ${{ steps.resolver.outputs.skipped }}
+    steps:
+      - name: Checkout pinned source without credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run synthetic TUF resolver tests independently
+        id: resolver
+        shell: bash
+        run: |
+          set +e
+          python3 -m unittest -v tests.test_sigstore_tuf_target 2>&1 | tee "$RUNNER_TEMP/tuf-resolver-tests.log"
+          test_rc=${PIPESTATUS[0]}
+          set -e
+          python3 - "$RUNNER_TEMP/tuf-resolver-tests.log" "$GITHUB_OUTPUT" "$test_rc" <<'PY'
+          import re,sys
+          log_path,output_path,rc=sys.argv[1:]
+          text=open(log_path,encoding="utf-8",errors="replace").read()
+          run=re.search(r"^Ran ([0-9]+) tests? in ",text,re.M)
+          summary=re.search(r"^(OK(?: \(.*\))?|FAILED \((.*)\))$",text,re.M)
+          count=int(run.group(1)) if run else 0
+          details=summary.group(2) if summary and summary.group(2) else ""
+          if summary and summary.group(1).startswith("OK"):
+              ok_details=re.search(r"\((.*)\)$",summary.group(1))
+              details=ok_details.group(1) if ok_details else ""
+          def number(name):
+              match=re.search(rf"(?:^|, ){name}=([0-9]+)",details)
+              return int(match.group(1)) if match else 0
+          if summary:
+              failed=number("failures")+number("errors")
+              skipped=number("skipped")
+              passed=max(0,count-failed-skipped)
+          else:
+              passed=failed=skipped="UNKNOWN"
+          result="PASS" if rc=="0" and count>0 and failed==0 and skipped==0 and summary and summary.group(1).startswith("OK") else "FAIL"
+          with open(output_path,"a",encoding="utf-8") as out:
+              for key,value in (("result",result),("count",count),("passed",passed),("failed",failed),("skipped",skipped)):
+                  out.write(f"{key}={value}\n")
+          print(f"TUF_RESOLVER_SYNTHETIC_TESTS={result} COUNT={count} PASSED={passed} FAILED={failed} SKIPPED={skipped}")
+          PY
+          if [[ "$test_rc" -ne 0 ]]; then exit "$test_rc"; fi
+          if ! grep -qx 'result=PASS' "$GITHUB_OUTPUT"; then exit 1; fi
+
+  gh-apt-freshness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      signature: ${{ steps.freshness.outputs.signature }}
+      digest: ${{ steps.freshness.outputs.digest }}
+      signed_date: ${{ steps.freshness.outputs.signed_date }}
+      valid_until: ${{ steps.freshness.outputs.valid_until }}
+      age_seconds: ${{ steps.freshness.outputs.age_seconds }}
+      freshness: ${{ steps.freshness.outputs.freshness }}
+      first_blocker: ${{ steps.freshness.outputs.first_blocker }}
+    steps:
+      - name: Check one public GitHub CLI InRelease snapshot
+        id: freshness
+        shell: bash
+        env:
+          GH_KEY_FINGERPRINT: 7F38BBB59D064DBCB3D84D725612B36462313325
+          GH_KEYRING_SHA256: 6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_OUTPUT" "$GH_KEY_FINGERPRINT" "$GH_KEYRING_SHA256" <<'PY'
+          import hashlib,os,re,subprocess,sys,tempfile,urllib.request
+          from datetime import datetime,timedelta,timezone
+          from email.utils import parsedate_to_datetime
+
+          output_path,expected_fpr,expected_key_sha=sys.argv[1:]
+          values={"signature":"NOT_RUN","digest":"NOT_AVAILABLE","signed_date":"NOT_AUTHENTICATED",
+                  "valid_until":"UNKNOWN","age_seconds":"UNKNOWN","freshness":"NOT_RUN",
+                  "first_blocker":"NONE"}
+          def save():
+              with open(output_path,"a",encoding="utf-8") as out:
+                  for key,value in values.items(): out.write(f"{key}={value}\n")
+          def fetch(url,path):
+              request=urllib.request.Request(url,headers={"Cache-Control":"no-cache","Pragma":"no-cache"})
+              with urllib.request.urlopen(request,timeout=30) as response,open(path,"wb") as target:
+                  target.write(response.read())
+          try:
+              with tempfile.TemporaryDirectory(prefix="gh-apt-freshness-") as temp:
+                  keyring=os.path.join(temp,"githubcli-archive-keyring.gpg")
+                  release=os.path.join(temp,"InRelease")
+                  clear=os.path.join(temp,"InRelease.clear")
+                  fetch("https://cli.github.com/packages/githubcli-archive-keyring.gpg",keyring)
+                  key_sha=hashlib.sha256(open(keyring,"rb").read()).hexdigest()
+                  if key_sha!=expected_key_sha:
+                      raise RuntimeError("pinned GitHub CLI keyring SHA-256 mismatch")
+                  key_info=subprocess.run(["gpg","--batch","--show-keys","--with-colons",keyring],capture_output=True,text=True,check=True).stdout
+                  key_fprs={line.split(":")[9].upper() for line in key_info.splitlines() if line.startswith("fpr:") and len(line.split(":"))>9}
+                  if expected_fpr not in key_fprs:
+                      raise RuntimeError("pinned GitHub CLI signer fingerprint absent from keyring")
+                  fetch("https://cli.github.com/packages/dists/stable/InRelease",release)
+                  raw=open(release,"rb").read()
+                  values["digest"]=hashlib.sha256(raw).hexdigest()
+                  gpgv=subprocess.run(["gpgv","--status-fd=1","--keyring",keyring,release],capture_output=True,text=True)
+                  print(gpgv.stdout,end="")
+                  print(gpgv.stderr,end="",file=sys.stderr)
+                  valid=[]
+                  for line in gpgv.stdout.splitlines():
+                      parts=line.split()
+                      if len(parts)>2 and parts[0]=="[GNUPG:]" and parts[1]=="VALIDSIG":
+                          valid.append((parts[11] if len(parts)>=12 else parts[2]).upper())
+                  if gpgv.returncode!=0 or valid!=[expected_fpr]:
+                      values["signature"]="FAIL"
+                      raise RuntimeError("gpgv did not validate exactly the pinned GitHub CLI signer")
+                  values["signature"]="PASS_PINNED_SIGNER"
+                  text=raw.decode("utf-8")
+                  body=re.split(r"\r?\n-----BEGIN PGP SIGNATURE-----",text,maxsplit=1)[0]
+                  fields={}
+                  for line in body.splitlines():
+                      match=re.match(r"^(Origin|Label|Codename|Date|Valid-Until|Components|Architectures):\s*(.+)$",line)
+                      if match:
+                          if match.group(1) in fields: raise RuntimeError("duplicate signed InRelease field")
+                          fields[match.group(1)]=match.group(2).strip()
+                  if fields.get("Origin")!="gh" or fields.get("Label")!="gh" or fields.get("Codename")!="stable":
+                      raise RuntimeError("signed InRelease repository identity mismatch")
+                  if fields.get("Components")!="main" or "amd64" not in fields.get("Architectures","").split():
+                      raise RuntimeError("signed InRelease component or architecture mismatch")
+                  if "Date" not in fields: raise RuntimeError("signed InRelease Date is absent")
+                  date=parsedate_to_datetime(fields["Date"])
+                  if date.tzinfo is None: raise RuntimeError("signed InRelease Date has no timezone")
+                  now=datetime.now(timezone.utc)
+                  age=now-date
+                  values["signed_date"]=date.astimezone(timezone.utc).isoformat().replace("+00:00","Z")
+                  values["valid_until"]=fields.get("Valid-Until","ABSENT")
+                  values["age_seconds"]=str(int(age.total_seconds()))
+                  expired=False
+                  if fields.get("Valid-Until"):
+                      expiry=parsedate_to_datetime(fields["Valid-Until"])
+                      if expiry.tzinfo is None: raise RuntimeError("Valid-Until has no timezone")
+                      expired=now>expiry
+                  stale=age>timedelta(hours=24)
+                  future=age < -timedelta(minutes=5)
+                  values["freshness"]="PASS" if not expired and not stale and not future else "FAIL"
+                  if expired: values["first_blocker"]="SIGNED_VALID_UNTIL_EXPIRED"
+                  elif future: values["first_blocker"]="SIGNED_DATE_FUTURE"
+                  elif stale: values["first_blocker"]="SIGNED_DATE_EXCEEDS_24_HOURS"
+          except Exception as exc:
+              if values["first_blocker"]=="NONE": values["first_blocker"]="INRELEASE_CHECK_FAILED: "+type(exc).__name__
+              if values["signature"]=="NOT_RUN" and "gpgv" in str(exc).lower(): values["signature"]="FAIL"
+              if values["freshness"]=="NOT_RUN": values["freshness"]="FAIL"
+              print("GH_APT_CHECK_ERROR="+str(exc),file=sys.stderr)
+          save()
+          print("GH_APT_INRELEASE_SHA256="+values["digest"])
+          print("GH_APT_SIGNATURE="+values["signature"])
+          print("GH_APT_SIGNED_DATE="+values["signed_date"])
+          print("GH_APT_VALID_UNTIL="+values["valid_until"])
+          print("GH_APT_AGE_SECONDS="+values["age_seconds"])
+          print("GH_APT_FRESHNESS="+values["freshness"])
+          print("GH_APT_FIRST_BLOCKER="+values["first_blocker"])
+          sys.exit(0 if values["signature"].startswith("PASS") and values["freshness"]=="PASS" else 1)
+          PY
+
+  aggregate-validation:
+    if: always()
+    needs: [route-b-controls, tuf-resolver-tests, gh-apt-freshness]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ROUTE_B_CONTROLS_RESULT: ${{ needs.route-b-controls.result }}
+      ROUTE_B_CONTROLS_COUNT: ${{ needs.route-b-controls.outputs.count }}
+      ROUTE_B_CONTROLS_PASSED: ${{ needs.route-b-controls.outputs.passed }}
+      ROUTE_B_CONTROLS_FAILED: ${{ needs.route-b-controls.outputs.failed }}
+      ROUTE_B_CONTROLS_SKIPPED: ${{ needs.route-b-controls.outputs.skipped }}
+      TUF_TESTS_RESULT: ${{ needs.tuf-resolver-tests.result }}
+      TUF_TESTS_COUNT: ${{ needs.tuf-resolver-tests.outputs.count }}
+      TUF_TESTS_PASSED: ${{ needs.tuf-resolver-tests.outputs.passed }}
+      TUF_TESTS_FAILED: ${{ needs.tuf-resolver-tests.outputs.failed }}
+      TUF_TESTS_SKIPPED: ${{ needs.tuf-resolver-tests.outputs.skipped }}
+      GH_APT_JOB_RESULT: ${{ needs.gh-apt-freshness.result }}
+      GH_APT_SIGNATURE: ${{ needs.gh-apt-freshness.outputs.signature }}
+      GH_APT_DIGEST: ${{ needs.gh-apt-freshness.outputs.digest }}
+      GH_APT_SIGNED_DATE: ${{ needs.gh-apt-freshness.outputs.signed_date }}
+      GH_APT_VALID_UNTIL: ${{ needs.gh-apt-freshness.outputs.valid_until }}
+      GH_APT_AGE_SECONDS: ${{ needs.gh-apt-freshness.outputs.age_seconds }}
+      GH_APT_FRESHNESS: ${{ needs.gh-apt-freshness.outputs.freshness }}
+      GH_APT_FIRST_BLOCKER: ${{ needs.gh-apt-freshness.outputs.first_blocker }}
+    steps:
+      - name: Write final aggregate and fail closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          FRESHNESS="${GH_APT_FRESHNESS:-NOT_RUN}"
+          [[ -n "$FRESHNESS" ]] || FRESHNESS=NOT_RUN
+          FIRST="${GH_APT_FIRST_BLOCKER:-NONE}"
+          [[ -n "$FIRST" ]] || FIRST=NONE
+          if [[ "$FRESHNESS" != "PASS" ]]; then
+            FINAL=BLOCKED
+            [[ "$FIRST" != "NONE" ]] || FIRST="GH_APT_FRESHNESS_${GH_APT_JOB_RESULT:-UNKNOWN}"
+          elif [[ "${ROUTE_B_CONTROLS_RESULT:-}" != "success" || "${TUF_TESTS_RESULT:-}" != "success" ]]; then
+            FINAL=BLOCKED
+            FIRST="INDEPENDENT_TEST_JOB_FAILED_OR_SKIPPED"
+          else
+            FINAL=BLOCKED
+            FIRST="INDEPENDENT_TRUST_ANCHOR_NOT_ESTABLISHED"
+          fi
+          {
+            echo '# Independent Route B validation'
+            echo "- Route B control tests: ${ROUTE_B_CONTROLS_RESULT:-NOT_RUN}; count=${ROUTE_B_CONTROLS_COUNT:-UNKNOWN}; passed=${ROUTE_B_CONTROLS_PASSED:-UNKNOWN}; failed=${ROUTE_B_CONTROLS_FAILED:-UNKNOWN}; skipped=${ROUTE_B_CONTROLS_SKIPPED:-UNKNOWN}"
+            echo "- Synthetic TUF resolver tests: ${TUF_TESTS_RESULT:-NOT_RUN}; count=${TUF_TESTS_COUNT:-UNKNOWN}; passed=${TUF_TESTS_PASSED:-UNKNOWN}; failed=${TUF_TESTS_FAILED:-UNKNOWN}; skipped=${TUF_TESTS_SKIPPED:-UNKNOWN}"
+            echo "- GH APT signature: ${GH_APT_SIGNATURE:-NOT_RUN}"
+            echo "- GH APT InRelease SHA-256: ${GH_APT_DIGEST:-NOT_AVAILABLE}"
+            echo "- Signed Date: ${GH_APT_SIGNED_DATE:-NOT_AUTHENTICATED}"
+            echo "- Valid-Until: ${GH_APT_VALID_UNTIL:-UNKNOWN}"
+            echo "- Metadata age seconds: ${GH_APT_AGE_SECONDS:-UNKNOWN}"
+            echo "- GH APT freshness (24-hour max): $FRESHNESS"
+            echo "- First blocker: $FIRST"
+            echo '- Existing checkout action warning: Node.js 20 deprecation was observed on prior runs; pinned action was not changed.'
+            echo '- Synthetic TUF scope: local target bytes/schema only; remote hash-prefixed URL resolution and signed metadata chain are NOT_RUN.'
+            echo '- Public Sigstore TUF target authentication: NOT_RUN'
+            echo '- Independent trust anchor: NOT_ESTABLISHED'
+            echo '- Cosign execution: NOT_RUN'
+            echo '- KMS execution: NOT_RUN'
+            echo "- Final status: $FINAL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "FIRST_BLOCKER=$FIRST"
+          echo "FINAL_STATUS=$FINAL"
+          if [[ "$FINAL" != "PASS" ]]; then exit 1; fi
