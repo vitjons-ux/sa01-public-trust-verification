@@ -25,11 +25,15 @@ from pathlib import Path
 try:
     from scripts.openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
     from scripts.openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
-    from scripts.openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
+    from scripts.openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
+                                         materialize_authenticated_directory_symlink,
+                                         resolve_static_graph, select_dependency_graph, verify_configuration)
 except ModuleNotFoundError:  # Direct ``python scripts/openssl_trust_bridge.py`` execution.
     from openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
     from openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
-    from openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
+    from openssl_runtime import (RuntimeBlocked, RuntimeFile, inspect_elf,
+                                 materialize_authenticated_directory_symlink,
+                                 resolve_static_graph, select_dependency_graph, verify_configuration)
 
 
 DEBIAN_BASE = "https://deb.debian.org/debian"
@@ -529,6 +533,56 @@ def main() -> int:
                                    f"SOURCE_PACKAGE={entry.get('Source', name)}\nDEPENDENCY_PARENT={entry.get('_Dependency-Parents', 'UNKNOWN')}\n"
                                    f"DEPENDS={entry.get('Depends', '')}\n"
                                    f"PRE_DEPENDS={entry.get('Pre-Depends', '')}\nSHA256={entry['SHA256'].lower()}\n")
+        expected_interpreter = "/lib64/ld-linux-x86-64.so.2"
+        layout_alias = runtime_root / "lib64"
+        layout_package_count = 0
+        if os.path.lexists(layout_alias):
+            if not layout_alias.is_symlink() or os.readlink(layout_alias) != "usr/lib64":
+                raise RuntimeBlocked("existing authenticated /lib64 layout does not match the expected Ubuntu ABI alias")
+            layout_record = file_owners.get("lib64")
+            if not layout_record or layout_record[2] != "SYMLINK:usr/lib64":
+                raise RuntimeBlocked("existing /lib64 layout lacks authenticated package provenance")
+        else:
+            layout_records = [(suite, record) for suite, records in ubuntu_indexes.items() for record in records
+                              if record.get("Package") == "base-files" and record.get("Architecture") == "amd64"]
+            if not layout_records:
+                raise RuntimeBlocked("authenticated base-files package index record is absent")
+            layout_versions = sorted({record.get("Version", "") for _, record in layout_records},
+                                     key=functools.cmp_to_key(compare_debian_versions))
+            layout_version = layout_versions[-1]
+            exact_layout_records = [(suite, record) for suite, record in layout_records
+                                    if record.get("Version") == layout_version]
+            layout_identities = {(record.get("SHA256", "").lower(), record.get("Filename", ""))
+                                 for _, record in exact_layout_records}
+            if len(layout_identities) != 1:
+                raise RuntimeBlocked("authenticated base-files package record is ambiguous")
+            layout_suite, layout_entry = max(exact_layout_records,
+                                             key=lambda pair: {"noble-security": 3, "noble-updates": 2,
+                                                               "noble": 1}.get(pair[0], 0))
+            if not re.fullmatch(r"[0-9a-f]{64}", layout_entry.get("SHA256", "")) or not layout_entry.get("Filename"):
+                raise RuntimeBlocked("authenticated base-files package record lacks exact SHA256 or Filename")
+            layout_deb = work / "base-files-layout.deb"
+            layout_data = fetch(f"{suite_base[layout_suite]}/{layout_entry['Filename']}", layout_deb)
+            layout_actual = sha256_bytes(layout_data)
+            if layout_actual != layout_entry["SHA256"].lower():
+                raise RuntimeBlocked("base-files layout package SHA256 mismatch")
+            layout_source_root = work / "base-files-layout-source"
+            extract_package(layout_deb, layout_source_root, "base-files", layout_version, "amd64",
+                            evidence, "runtime-layout-base-files")
+            link_target = materialize_authenticated_directory_symlink(
+                source=layout_source_root / "lib64", source_root=layout_source_root,
+                destination=layout_alias, root=runtime_root, expected_target="usr/lib64")
+            file_owners["lib64"] = ("base-files", layout_version, "SYMLINK:" + link_target)
+            layout_package_count = 1
+            (evidence / "runtime-layout-package-base-files.txt").write_text(
+                f"PACKAGE=base-files\nVERSION={layout_version}\nARCH=amd64\nSUITE={layout_suite}\n"
+                f"SOURCE_PACKAGE={layout_entry.get('Source', 'base-files')}\n"
+                f"EXPECTED_SHA256={layout_entry['SHA256'].lower()}\nACTUAL_SHA256={layout_actual}\nMATCH=TRUE\n"
+                "ROLE=AUTHENTICATED_PT_INTERP_FILESYSTEM_LAYOUT\n"
+                "PACKAGE_MAINTAINER_SCRIPTS=NOT_RUN\nSYSTEM_INSTALL=NOT_PERFORMED\n"
+                f"SYMLINK_PATH=/lib64\nSYMLINK_TARGET={link_target}\n"
+                "TARGET_PATH=/usr/lib64/ld-linux-x86-64.so.2\n",
+                encoding="utf-8")
         for rel, (owner, version, digest) in sorted(file_owners.items()):
             row = {"path": rel, "package": owner, "version": version, "sha256": digest}
             if digest.startswith("SYMLINK:"):
@@ -544,11 +598,12 @@ def main() -> int:
                       for row in symlink_inventory) + ("\n" if symlink_inventory else "NONE_FOUND\n"),
             encoding="utf-8")
         journal.finish("RUNTIME_DEPENDENCY_RESOLUTION", "PASS_WITH_AUTHENTICATED_INDEXES",
-                       objects_checked=len(closure), evidence_id="runtime-package-graph.txt")
+                       objects_checked=len(closure) + layout_package_count,
+                       evidence_id="runtime-package-graph.txt" +
+                       (";runtime-layout-package-base-files.txt" if layout_package_count else ""))
         runtime_files = [RuntimeFile(runtime_root / row["path"], row["package"], row["version"],
                                      row["sha256"], True) for row in runtime_inventory]
         openssl_path = runtime_root / "usr/bin/openssl"
-        expected_interpreter = "/lib64/ld-linux-x86-64.so.2"
         journal.start("PROVIDER_MODULE_INVENTORY", "openssl-provider-inventory.txt")
         provider_files = [row for row in runtime_inventory if "/ossl-modules/" in "/" + row["path"]]
         (evidence / "openssl-provider-inventory.txt").write_text(

@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 
@@ -180,6 +180,52 @@ def _inside(root: Path, path: Path) -> Path:
     if not resolved.is_file():
         raise RuntimeBlocked("runtime path is not a regular file")
     return resolved
+
+
+def materialize_authenticated_directory_symlink(*, source: Path, source_root: Path,
+                                                destination: Path, root: Path,
+                                                expected_target: str) -> str:
+    """Copy one authenticated package directory alias into a staged root.
+
+    This is for package-owned root filesystem compatibility links such as
+    Ubuntu's /lib64 -> usr/lib64.  The source link must have been extracted from
+    a package whose hash was checked against authenticated repository metadata.
+    The target must already exist inside the staged root.  No absolute or
+    parent-traversing targets are accepted.
+    """
+    root = root.resolve(strict=True)
+    source_root = source_root.resolve(strict=True)
+    try:
+        if source.parent.resolve(strict=True) != source_root:
+            raise RuntimeBlocked("layout symlink source is outside its authenticated package extraction root")
+    except OSError as exc:
+        raise RuntimeBlocked("layout symlink source is missing") from exc
+    if not source.is_symlink():
+        raise RuntimeBlocked("authenticated package lacks the required layout symlink")
+    actual_target = os.readlink(source)
+    if actual_target != expected_target:
+        raise RuntimeBlocked("authenticated layout symlink target is unexpected")
+    target_parts = PurePosixPath(actual_target)
+    if target_parts.is_absolute() or not target_parts.parts or any(part in {"", ".", ".."} for part in target_parts.parts):
+        raise RuntimeBlocked("authenticated layout symlink target has unsafe path semantics")
+    try:
+        if destination.parent.resolve(strict=True) != root:
+            raise RuntimeBlocked("layout symlink destination is not at the staging root")
+        staged_target = root.joinpath(*target_parts.parts).resolve(strict=True)
+        staged_target.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise RuntimeBlocked("layout symlink target is missing or escapes the staging root") from exc
+    if not staged_target.is_dir():
+        raise RuntimeBlocked("layout symlink target is not a staged directory")
+    if os.path.lexists(destination):
+        raise RuntimeBlocked("layout symlink destination already exists")
+    destination.symlink_to(actual_target)
+    try:
+        if destination.resolve(strict=True) != staged_target:
+            raise RuntimeBlocked("materialized layout symlink does not resolve to its authenticated target")
+    except OSError as exc:
+        raise RuntimeBlocked("materialized layout symlink could not be resolved") from exc
+    return actual_target
 
 
 def resolve_static_graph(*, root: Path, executable: Path, interpreter: str,

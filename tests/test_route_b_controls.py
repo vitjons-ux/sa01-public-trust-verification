@@ -11,6 +11,7 @@ from scripts.openssl_trust_bridge import (DEBIAN_TRIXIE_MAX_AGE_HOURS, EvidenceB
                                           release_sha256_entries, select_package, validate_gpgv_status, validate_release_freshness,
                                           write_sha256_manifest, pinned_signing_key_status)
 from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, dependency_clauses,
+                                     materialize_authenticated_directory_symlink,
                                      resolve_static_graph, select_dependency_graph)
 from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status,
                                       require_dataset_set, validate_evaluator_result, verifier_gate)
@@ -239,6 +240,38 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
                 resolve_static_graph(root=root, executable=root / "usr/bin/openssl",
                     interpreter="/lib64/ld-linux-x86-64.so.2", library_dirs=("/lib/x86_64-linux-gnu",),
                     files=files, inspect=inspect)
+        finally: tmp.cleanup()
+
+    def test_authenticated_ubuntu_interpreter_layout_alias_resolves_inside_staging_root(self):
+        tmp = tempfile.TemporaryDirectory(); base = Path(tmp.name)
+        source_root = base / "authenticated-base-files"
+        source_root.mkdir()
+        (source_root / "lib64").symlink_to("usr/lib64")
+        runtime_root = base / "runtime-root"
+        (runtime_root / "usr/lib64").mkdir(parents=True)
+        try:
+            target = materialize_authenticated_directory_symlink(
+                source=source_root / "lib64", source_root=source_root,
+                destination=runtime_root / "lib64", root=runtime_root,
+                expected_target="usr/lib64")
+            self.assertEqual(target, "usr/lib64")
+            self.assertTrue((runtime_root / "lib64").is_symlink())
+            self.assertEqual((runtime_root / "lib64").resolve(strict=True), (runtime_root / "usr/lib64").resolve(strict=True))
+        finally: tmp.cleanup()
+
+    def test_authenticated_interpreter_layout_alias_rejects_parent_traversal(self):
+        tmp = tempfile.TemporaryDirectory(); base = Path(tmp.name)
+        source_root = base / "authenticated-base-files"
+        source_root.mkdir()
+        (source_root / "lib64").symlink_to("../outside")
+        runtime_root = base / "runtime-root"
+        (runtime_root / "usr/lib64").mkdir(parents=True)
+        try:
+            with self.assertRaises(RuntimeBlocked):
+                materialize_authenticated_directory_symlink(
+                    source=source_root / "lib64", source_root=source_root,
+                    destination=runtime_root / "lib64", root=runtime_root,
+                    expected_target="../outside")
         finally: tmp.cleanup()
 
     def test_runtime_wrong_elf_architecture_blocks(self):
