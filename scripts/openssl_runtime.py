@@ -184,6 +184,7 @@ def _inside(root: Path, path: Path) -> Path:
 
 def resolve_static_graph(*, root: Path, executable: Path, interpreter: str,
                          library_dirs: Iterable[str], files: Iterable[RuntimeFile],
+                         additional_roots: Iterable[Path] = (),
                          inspect: Callable[[Path], ElfInfo] = inspect_elf) -> list[dict[str, str]]:
     """Resolve the ELF dependency graph using only authenticated staged files.
 
@@ -209,6 +210,7 @@ def resolve_static_graph(*, root: Path, executable: Path, interpreter: str,
     queue = [root_exe]
     if interpreter:
         queue.append(_inside(root, root / interpreter.lstrip("/")))
+    queue.extend(_inside(root, candidate) for candidate in additional_roots)
     seen: set[Path] = set()
     rows: list[dict[str, str]] = []
     while queue:

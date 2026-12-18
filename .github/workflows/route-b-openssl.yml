@@ -20,12 +20,24 @@ jobs:
           persist-credentials: false
       - name: Run OpenSSL runtime and advisory gate regression tests
         id: regression
-        run: python3 -m unittest discover -v
+        if: always() && steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          set +e
+          python3 -m unittest discover -v 2>&1 | tee "$RUNNER_TEMP/route-b-tests.log"
+          test_rc=${PIPESTATUS[0]}
+          echo "exit_code=$test_rc" >> "$GITHUB_OUTPUT"
+          exit "$test_rc"
       - name: Acquire Debian-pinned Ubuntu keyring and patched packages
         id: evidence
         if: always() && steps.checkout.outcome == 'success'
         shell: bash
-        run: python3 scripts/openssl_trust_bridge.py --evidence "$RUNNER_TEMP/openssl-evidence"
+        run: |
+          set +e
+          python3 scripts/openssl_trust_bridge.py --evidence "$RUNNER_TEMP/openssl-evidence"
+          bridge_rc=$?
+          echo "exit_code=$bridge_rc" >> "$GITHUB_OUTPUT"
+          exit "$bridge_rc"
       - name: Upload filtered OpenSSL evidence
         if: always() && steps.evidence.outputs.evidence_dir != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -34,3 +46,30 @@ jobs:
           path: ${{ steps.evidence.outputs.evidence_dir }}
           if-no-files-found: warn
           retention-days: 14
+      - name: Publish archive-independent verification summary
+        id: summary
+        if: always()
+        shell: bash
+        env:
+          TEST_EXIT: ${{ steps.regression.outputs.exit_code || '1' }}
+          BRIDGE_EXIT: ${{ steps.evidence.outputs.exit_code || '1' }}
+        run: |
+          if [[ -f scripts/route_b_summary.py ]]; then
+            python3 scripts/route_b_summary.py \
+              --evidence "$RUNNER_TEMP/openssl-evidence" \
+              --tests "$RUNNER_TEMP/route-b-tests.log" \
+              --test-exit "$TEST_EXIT" \
+              --bridge-exit "$BRIDGE_EXIT"
+            exit $?
+          fi
+          {
+            echo '# Route B OpenSSL verification summary'
+            echo
+            echo "- Run ID: \`$GITHUB_RUN_ID\`"
+            echo "- Commit SHA: \`$GITHUB_SHA\`"
+            echo "- Runner: \`$RUNNER_NAME / $RUNNER_OS / $RUNNER_ARCH\`"
+            echo '- Tests: NOT_RUN (checkout failed or summary script unavailable)'
+            echo '- Bridge: NOT_RUN or failed before evidence initialization'
+            echo '- Final verifier gate: BLOCKED'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

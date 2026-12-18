@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -23,9 +24,11 @@ from pathlib import Path
 
 try:
     from scripts.openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from scripts.openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
     from scripts.openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
 except ModuleNotFoundError:  # Direct ``python scripts/openssl_trust_bridge.py`` execution.
     from openssl_advisory import DatasetRecord, dataset_status, require_dataset_set, verifier_gate
+    from openssl_observability import STAGE_NAMES, StageJournal, provider_inventory_status, sanitize_diagnostic
     from openssl_runtime import RuntimeBlocked, RuntimeFile, inspect_elf, resolve_static_graph, select_dependency_graph, verify_configuration
 
 
@@ -284,6 +287,9 @@ def main() -> int:
     args = parser.parse_args()
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
+    journal = StageJournal(evidence / "stage-execution.json")
+    for stage in STAGE_NAMES:
+        journal.not_run(stage, "A preceding stage has not completed yet.")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as stream:
@@ -291,11 +297,14 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="sa01-trust-bridge-"))
     statuses: dict[str, str] = {}
     error = ""
+    diagnostic_roots = tuple(filter(None, (str(evidence.parent), os.getenv("RUNNER_TEMP", ""),
+                                            os.getenv("GITHUB_WORKSPACE", ""), "/home/runner/")))
     try:
         # Debian trust is anchored to the independently pinned Trixie archive
         # and stable-release fingerprints, never to the Ubuntu runner keyring.
         keys_dir = work / "debian-keys"
         keys_dir.mkdir()
+        journal.start("DEBIAN_METADATA_AUTHENTICATION", "debian-trixie-InRelease-signature.txt")
         archive_key = fetch(f"{DEBIAN_FTP_KEYS}/archive-key-13.asc", keys_dir / "archive-key-13.asc")
         stable_key = fetch(f"{DEBIAN_FTP_KEYS}/release-13.asc", keys_dir / "release-13.asc")
         if sha256_bytes(archive_key) != DEBIAN_ARCHIVE_KEY_SHA256:
@@ -338,9 +347,15 @@ def main() -> int:
         _, debian_release = verify_release(debian_url, keyring, (DEBIAN_ARCHIVE_FPR, DEBIAN_STABLE_FPR), evidence,
                                            "debian-trixie", "stable", "trixie",
                                            DEBIAN_TRIXIE_MAX_AGE_HOURS)
+        journal.finish("DEBIAN_METADATA_AUTHENTICATION", "PASS_WITH_PINNED_ROOT_LIMITATION",
+                       objects_checked=1, evidence_id="debian-trixie-InRelease-signature.txt")
+        journal.start("PACKAGE_INDEX_VERIFICATION", "debian-trixie-Packages-index.sha256")
         debian_index_path = "main/binary-amd64/Packages.xz"
         debian_index = authenticated_index(f"{DEBIAN_BASE}/dists/trixie", debian_release, debian_index_path, evidence, "debian-trixie")
         debian_entry = select_package(package_stanzas(debian_index), "ubuntu-keyring", UBUNTU_KEYRING_VERSION, "all")
+        journal.finish("PACKAGE_INDEX_VERIFICATION", "PASS", objects_checked=1,
+                       evidence_id="debian-trixie-Packages-index.sha256")
+        journal.start("UBUNTU_KEYRING_AUTHENTICATION", "debian-ubuntu-keyring-package.sha256")
         deb = work / Path(debian_entry["Filename"]).name
         deb_data = fetch(f"{DEBIAN_BASE}/{debian_entry['Filename']}", deb)
         deb_hash = sha256_bytes(deb_data)
@@ -388,8 +403,11 @@ def main() -> int:
             f"FINGERPRINT={UBUNTU_ARCHIVE_FPR}\nALGORITHM=RSA\nBITS={target['bits']}\nCAPABILITIES={target['caps']}\nCREATED_EPOCH={target['created']}\nEXPIRES_EPOCH={target['expires'] or 'NO_EXPIRY'}\nREVOCATION_STATUS=NOT_REVOKED_IN_EXTRACTED_KEYRING\n", encoding="utf-8")
         statuses["UBUNTU_KEY_FINGERPRINT_MATCH"] = "PASS"
         statuses["UBUNTU_KEY_AUTHORITY"] = "MATCHED_TO_OFFICIAL_IDENTITY_VIA_DEBIAN_AUTHENTICATED_PACKAGE; ROOT_LIMITED_TO_PINNED_DEBIAN_FINGERPRINTS"
+        journal.finish("UBUNTU_KEYRING_AUTHENTICATION", "PASS_WITH_DEBIAN_ROOT_LIMITATION",
+                       objects_checked=1, evidence_id="ubuntu-key-identity-summary.txt")
 
         # Verify fresh Ubuntu metadata using only the independently obtained key.
+        journal.start("UBUNTU_KEYRING_AUTHENTICATION", "ubuntu-ring-import.txt;ubuntu-pinned.gpg")
         isolated_home = work / "gnupg-ubuntu"
         isolated_home.mkdir(mode=0o700)
         ubuntu_env = os.environ.copy()
@@ -400,6 +418,8 @@ def main() -> int:
             raise EvidenceBlocked("could not isolate the expected Ubuntu signer key")
         pinned_ubuntu_ring = work / "ubuntu-pinned.gpg"
         pinned_ubuntu_ring.write_bytes(exported_ubuntu.stdout)
+        journal.finish("UBUNTU_KEYRING_AUTHENTICATION", "PASS_PINNED_KEY_EXPORTED; ROOT_LIMITED_TO_DEBIAN",
+                       objects_checked=1, evidence_id="ubuntu-ring-import.txt;ubuntu-pinned.gpg")
         ubuntu_suites = ((UBUNTU_BASE, "noble"), (UBUNTU_BASE, "noble-updates"), (UBUNTU_SECURITY, "noble-security"))
         (evidence / "ubuntu-freshness-policy.txt").write_text(
             "IMMUTABLE_RELEASE=noble; Valid-Until absent; signed Release Date retained as provenance, not freshness proof\n"
@@ -410,15 +430,22 @@ def main() -> int:
         for base, suite in ubuntu_suites:
             rel_url = f"{base}/dists/{suite}/InRelease"
             max_age = None if suite == "noble" else DEBIAN_TRIXIE_MAX_AGE_HOURS
+            journal.start("UBUNTU_INRELEASE_AUTHENTICATION", f"ubuntu-{suite}-InRelease-signature.txt")
             _, release = verify_release(rel_url, pinned_ubuntu_ring, (UBUNTU_ARCHIVE_FPR,), evidence,
                                         f"ubuntu-{suite}", suite, "noble", max_age)
+            journal.finish("UBUNTU_INRELEASE_AUTHENTICATION", "PASS_WITH_DEBIAN_BRIDGE_LIMITATION",
+                           objects_checked=1, evidence_id=f"ubuntu-{suite}-InRelease-signature.txt")
+            journal.start("PACKAGE_INDEX_VERIFICATION", f"ubuntu-{suite}-Packages-index.sha256")
             if "main/binary-amd64/Packages.xz" not in release_sha256_entries(release):
                 raise EvidenceBlocked(f"Ubuntu {suite} Release identity/index path is not as expected")
             index_path = "main/binary-amd64/Packages.xz"
             index = authenticated_index(f"{base}/dists/{suite}", release, index_path, evidence, f"ubuntu-{suite}")
             ubuntu_indexes[suite] = package_stanzas(index)
+            journal.finish("PACKAGE_INDEX_VERIFICATION", "PASS", objects_checked=len(ubuntu_indexes[suite]),
+                           evidence_id=f"ubuntu-{suite}-Packages-index.sha256")
         statuses["UBUNTU_INRELEASE_INDEPENDENT_VERIFICATION"] = "PASS_WITH_DEBIAN_PACKAGE_AND_PINNED_DEBIAN_ROOT"
 
+        journal.start("OPENSSL_PACKAGE_VERIFICATION", "ubuntu-openssl.sha256;ubuntu-libssl3t64.sha256")
         requested: dict[str, dict[str, str]] = {}
         for name in ("openssl", "libssl3t64"):
             entries = [p for suite in ("noble-security", "noble-updates", "noble") for p in ubuntu_indexes[suite]
@@ -450,7 +477,10 @@ def main() -> int:
             # together only after the complete package-level dependency graph is
             # selected from authenticated Ubuntu indexes.
             requested_debs[name] = deb
+        journal.finish("OPENSSL_PACKAGE_VERIFICATION", "PASS", objects_checked=len(requested_debs),
+                       evidence_id="ubuntu-openssl.sha256;ubuntu-libssl3t64.sha256")
 
+        journal.start("RUNTIME_DEPENDENCY_RESOLUTION", "runtime-package-graph.txt")
         closure = select_dependency_graph(roots=list(requested.values()), indexes=ubuntu_indexes,
                                           compare=compare_debian_versions)
         suite_base = {"noble-security": UBUNTU_SECURITY, "noble-updates": UBUNTU_BASE,
@@ -513,24 +543,38 @@ def main() -> int:
             "\n".join("\t".join(row[k] for k in ("path", "package", "version", "sha256"))
                       for row in symlink_inventory) + ("\n" if symlink_inventory else "NONE_FOUND\n"),
             encoding="utf-8")
+        journal.finish("RUNTIME_DEPENDENCY_RESOLUTION", "PASS_WITH_AUTHENTICATED_INDEXES",
+                       objects_checked=len(closure), evidence_id="runtime-package-graph.txt")
         runtime_files = [RuntimeFile(runtime_root / row["path"], row["package"], row["version"],
                                      row["sha256"], True) for row in runtime_inventory]
         openssl_path = runtime_root / "usr/bin/openssl"
         expected_interpreter = "/lib64/ld-linux-x86-64.so.2"
+        journal.start("PROVIDER_MODULE_INVENTORY", "openssl-provider-inventory.txt")
+        provider_files = [row for row in runtime_inventory if "/ossl-modules/" in "/" + row["path"]]
+        (evidence / "openssl-provider-inventory.txt").write_text(
+            "\n".join(f"{row['path']}\t{row['package']}\t{row['version']}\t{row['sha256']}" for row in provider_files)
+            + ("\n" if provider_files else "NONE_FOUND\n"), encoding="utf-8")
+        if provider_files:
+            journal.finish("PROVIDER_MODULE_INVENTORY", "PASS_PACKAGE_AUTHENTICATED; STATIC_ELF_CHECK_PENDING",
+                           objects_checked=len(provider_files), evidence_id="openssl-provider-inventory.txt")
+        else:
+            journal.finish("PROVIDER_MODULE_INVENTORY", "BLOCKED_PROVIDER_INVENTORY_EMPTY",
+                           evidence_id="openssl-provider-inventory.txt", error_category="MissingProvider")
+        journal.start("ELF_STATIC_ANALYSIS", "runtime-elf-graph.txt")
         executable_info = inspect_elf(openssl_path)
         if executable_info.interpreter != expected_interpreter:
             raise RuntimeBlocked("unexpected OpenSSL PT_INTERP")
         graph = resolve_static_graph(root=runtime_root, executable=openssl_path,
                                      interpreter=expected_interpreter,
                                      library_dirs=("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"),
-                                     files=runtime_files)
+                                     files=runtime_files,
+                                     additional_roots=[runtime_root / row["path"] for row in provider_files])
         (evidence / "runtime-elf-graph.txt").write_text(
             "\n".join("\t".join(row[k] for k in ("path", "package", "version", "sha256", "elf_class", "machine", "interpreter", "needed"))
                       for row in graph) + "\n", encoding="utf-8")
-        provider_files = [row for row in runtime_inventory if "/ossl-modules/" in "/" + row["path"]]
-        (evidence / "openssl-provider-inventory.txt").write_text(
-            "\n".join(f"{row['path']}\t{row['package']}\t{row['version']}\t{row['sha256']}" for row in provider_files)
-            + ("\n" if provider_files else "NONE_FOUND\n"), encoding="utf-8")
+        journal.finish("ELF_STATIC_ANALYSIS", "PASS_STATIC_METADATA_ONLY; PROVIDER_MODULES_INCLUDED",
+                       objects_checked=len(graph),
+                       evidence_id="runtime-elf-graph.txt")
         (evidence / "openssl-runtime-policy.txt").write_text(
             "CANDIDATE_EXECUTION=NOT_RUN; VERIFIER_GATE_REQUIRED\n"
             "LD_PRELOAD=UNSET\nLD_AUDIT=UNSET\nOPENSSL_ENGINES=UNSET\n"
@@ -546,19 +590,24 @@ def main() -> int:
         statuses["RUNTIME_DEPENDENCY_GRAPH"] = "AVAILABLE"
         statuses["RUNTIME_PACKAGE_AUTHENTICITY"] = "PASS_WITH_PINNED_UBUNTU_ARCHIVE_CHAIN"
         statuses["ELF_RESOLUTION"] = "PASS_STATIC_METADATA_ONLY"
-        statuses["PROVIDER_AUTHENTICITY"] = "PASS_PACKAGE_AUTHENTICATED_INVENTORY; ACTUAL_PROVIDER_BINDING_NOT_RUN"
+        statuses["PROVIDER_AUTHENTICITY"] = provider_inventory_status(len(provider_files))
         statuses["PATCHED_PACKAGES_HASH_VERIFICATION"] = "PASS"
         statuses["PATCHED_OPENSSL_VERSION"] = requested["openssl"]["Version"]
         statuses["PATCHED_LIBSSL_VERSION"] = requested["libssl3t64"]["Version"]
         (evidence / "patched-package-versions.txt").write_text(
             f"OPENSSL={requested['openssl']['Version']}\nLIBSSL3T64={requested['libssl3t64']['Version']}\nMINIMUM={OPENSSL_MIN_VERSION}\n",
             encoding="utf-8")
+        journal.start("CONFIGURATION_VERIFICATION", "openssl-configuration-blocker.txt")
         statuses["CONFIGURATION_BINDING"] = "BLOCKED_PENDING_AUTHENTICATED_CONFIG_AND_CONTROLLED_RUNTIME_BINDING"
         statuses["OPENSSL_RUNTIME_CLOSURE"] = "BLOCKED_PENDING_ACTUAL_CONTROLLED_RUNTIME_BINDING"
         config_candidates = [runtime_root / "etc/ssl/openssl.cnf", runtime_root / "usr/lib/ssl/openssl.cnf"]
         config_path = next((p for p in config_candidates if p.exists()), None)
         if config_path is None:
             statuses["CONFIGURATION_BINDING"] = "BLOCKED_CONFIGURATION_ABSENT"
+            (evidence / "openssl-configuration-verification.txt").write_text(
+                "STATUS=BLOCKED_CONFIGURATION_ABSENT\nRUNTIME_BINDING=NOT_RUN\n", encoding="utf-8")
+            journal.finish("CONFIGURATION_VERIFICATION", "BLOCKED_CONFIGURATION_ABSENT",
+                           evidence_id="openssl-configuration-verification.txt", error_category="MissingConfiguration")
         else:
             config_resolved = config_path.resolve(strict=True)
             config_rel = config_resolved.relative_to(runtime_root).as_posix()
@@ -568,16 +617,28 @@ def main() -> int:
                                      config_owner[2] if config_owner else "",
                                      bool(config_owner and not config_owner[2].startswith("SYMLINK:")))
                 statuses["CONFIGURATION_BINDING"] = "PASS_STATIC_PACKAGE_AUTHENTICATED; CONTROLLED_RUNTIME_BINDING_NOT_RUN"
+                config_hash = sha256(config_resolved.read_bytes()).hexdigest()
+                (evidence / "openssl-configuration-verification.txt").write_text(
+                    f"STATUS=PASS_STATIC_PACKAGE_AUTHENTICATED\nPATH={config_rel}\nSHA256={config_hash}\n"
+                    "INCLUDE_AND_DYNAMIC_COMPONENT_SCAN=PASS\nCONTROLLED_RUNTIME_BINDING=NOT_RUN\n",
+                    encoding="utf-8")
+                journal.finish("CONFIGURATION_VERIFICATION", "PASS_STATIC_ONLY; RUNTIME_BINDING_NOT_RUN",
+                               objects_checked=1, evidence_id="openssl-configuration-verification.txt")
             except Exception as exc:
                 statuses["CONFIGURATION_BINDING"] = "BLOCKED_" + type(exc).__name__.upper()
                 (evidence / "openssl-configuration-blocker.txt").write_text(
                     f"BLOCKER_TYPE={type(exc).__name__}\n", encoding="utf-8")
+                (evidence / "openssl-configuration-verification.txt").write_text(
+                    f"STATUS=BLOCKED\nERROR_CATEGORY={type(exc).__name__}\nRUNTIME_BINDING=NOT_RUN\n", encoding="utf-8")
+                journal.finish("CONFIGURATION_VERIFICATION", "BLOCKED", evidence_id="openssl-configuration-verification.txt",
+                               error_category=type(exc).__name__)
 
         # Official Canonical OVAL feeds are collected and freshness/hash-bound,
         # but their criteria are not interpreted by this project code. The gate
         # remains blocked until an independently accepted full-semantics SCAP
         # evaluator provides results bound to this exact inventory and datasets.
         oval_records: dict[str, DatasetRecord] = {}
+        journal.start("OVAL_DOCUMENT_VALIDATION", "ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
         for name, url in (("cve", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2"),
                           ("usn", "https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2")):
             dataset_path = work / f"noble-{name}.oval.xml.bz2"
@@ -600,21 +661,48 @@ def main() -> int:
                 "CRITERIA_EVALUATION=NOT_RUN; NO_INDEPENDENTLY_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR\n",
                 encoding="utf-8")
         require_dataset_set(oval_records, {"cve", "usn"})
+        journal.finish("OVAL_DOCUMENT_VALIDATION", "PASS_WITH_HTTPS_SOURCE_LIMITATION",
+                       objects_checked=len(oval_records), evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+        journal.not_run("OVAL_APPLICABILITY_EVALUATION", "No independently accepted full-semantics SCAP/OVAL evaluator is configured.")
+        journal.start("ADVISORY_CLEARANCE", "ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt")
+        journal.finish("ADVISORY_CLEARANCE", "BLOCKED_PENDING_FULL_SEMANTICS_EVALUATION",
+                       objects_checked=len(oval_records),
+                       evidence_id="ubuntu-noble-cve-oval.txt;ubuntu-noble-usn-oval.txt",
+                       error_category="EvaluatorNotAccepted")
+        journal.set_result("INDEPENDENT_TRUST_ANCHOR", "NOT_ESTABLISHED",
+                           evidence_id="trust-anchor-pins.txt", error_category="IndependentRootEvidenceMissing")
         statuses["CVE_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
         statuses["USN_OVAL_EVALUATION"] = "BLOCKED_PENDING_ACCEPTED_FULL_SEMANTICS_SCAP_EVALUATOR"
         statuses["UNRESOLVED_APPLICABLE_ADVISORIES"] = "UNKNOWN"
         statuses["OPENSSL_ADVISORY_CLEARANCE"] = "BLOCKED"
         statuses["INDEPENDENT_TRUST_ANCHOR"] = "NOT_ESTABLISHED"
+        package_authentication = "PASS" if (
+            statuses.get("PATCHED_PACKAGES_HASH_VERIFICATION") == "PASS"
+            and statuses.get("RUNTIME_PACKAGE_AUTHENTICITY", "").startswith("PASS")
+            and statuses.get("PROVIDER_AUTHENTICITY", "").startswith("PASS")
+        ) else "BLOCKED"
+        runtime_closure = "PASS" if (
+            statuses.get("OPENSSL_RUNTIME_CLOSURE") == "PASS"
+            and statuses.get("CONFIGURATION_BINDING", "").startswith("PASS")
+        ) else "BLOCKED"
+        journal.start("FINAL_VERIFIER_GATE", "trust-gate-status.txt")
         statuses["OPENSSL_VERIFIER_TRUST"] = verifier_gate(
-            package_authenticity="PASS" if statuses.get("PATCHED_PACKAGES_HASH_VERIFICATION") == "PASS" else "BLOCKED",
-            runtime_closure=statuses.get("OPENSSL_RUNTIME_CLOSURE", "BLOCKED"),
+            package_authenticity=package_authentication,
+            runtime_closure=runtime_closure,
             advisory_clearance=statuses.get("OPENSSL_ADVISORY_CLEARANCE", "BLOCKED"),
             independent_trust_anchor=statuses.get("INDEPENDENT_TRUST_ANCHOR", "NOT_ESTABLISHED"))
+        journal.finish("FINAL_VERIFIER_GATE", statuses["OPENSSL_VERIFIER_TRUST"], objects_checked=4,
+                       evidence_id="trust-gate-status.txt",
+                       error_category=None if statuses["OPENSSL_VERIFIER_TRUST"] == "PASS" else "MandatoryTrustGateNotPassed")
         statuses.setdefault("OPENSSL_RUNTIME_CLOSURE", "NOT_ESTABLISHED")
         statuses.setdefault("OPENSSL_ADVISORY_CLEARANCE", "NOT_ESTABLISHED")
         statuses.setdefault("OPENSSL_VERIFIER_TRUST", "BLOCKED")
     except Exception as exc:  # Evidence is still uploaded with an explicit blocker.
-        error = f"{type(exc).__name__}: {exc}"
+        error = sanitize_diagnostic(f"{type(exc).__name__}: {exc or 'exception message is empty'}", diagnostic_roots)
+        journal.fail_current(exc, traceback.format_exc(), diagnostic_roots)
+        safe_trace = sanitize_diagnostic(traceback.format_exc(), diagnostic_roots)
+        (evidence / "bridge-diagnostic.txt").write_text(f"BLOCKER={error}\n{safe_trace}\n", encoding="utf-8")
+        print(f"BRIDGE_FAILURE={error}", file=sys.stderr, flush=True)
         statuses.setdefault("DEBIAN_TRUST_ANCHOR", "NOT_ESTABLISHED")
         statuses.setdefault("DEBIAN_PACKAGE_AUTHENTICITY", "NOT_ESTABLISHED")
         statuses.setdefault("DEBIAN_UBUNTU_KEYRING_ACQUIRED", "NOT_ESTABLISHED")
@@ -631,6 +719,17 @@ def main() -> int:
         statuses["KMS_KEY_AUTHORITY"] = "NOT_ASSESSED"
         statuses["TUF_TRUST_ANCHOR"] = "NOT_ESTABLISHED"
         statuses["COSIGN_EXECUTION"] = "NOT_RUN"
+        if journal.records["OVAL_APPLICABILITY_EVALUATION"]["status"] == "NOT_RUN":
+            journal.not_run("OVAL_APPLICABILITY_EVALUATION", "Not evaluated; no accepted full-semantics evaluator.")
+        if journal.records["ADVISORY_CLEARANCE"]["status"] == "NOT_RUN":
+            journal.not_run("ADVISORY_CLEARANCE", "OVAL inputs or evaluator prerequisite failed before advisory clearance could be assessed.")
+        if journal.records["INDEPENDENT_TRUST_ANCHOR"]["status"] == "NOT_RUN":
+            journal.set_result("INDEPENDENT_TRUST_ANCHOR", "NOT_ESTABLISHED",
+                               evidence_id="trust-anchor-pins.txt", error_category="IndependentRootEvidenceMissing")
+        if journal.records["FINAL_VERIFIER_GATE"]["status"] == "NOT_RUN":
+            journal.set_result("FINAL_VERIFIER_GATE", "BLOCKED", evidence_id="trust-gate-status.txt",
+                               error_category="PrerequisiteEvaluationFailed")
+        journal.write()
         (evidence / "trust-gate-status.txt").write_text(
             "\n".join(f"{key}={value}" for key, value in sorted(statuses.items())) +
             (f"\nBLOCKER={error}" if error else "") + "\n", encoding="utf-8")
