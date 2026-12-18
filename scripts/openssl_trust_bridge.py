@@ -688,7 +688,10 @@ def main() -> int:
                 (evidence / "openssl-configuration-verification.txt").write_text(
                     f"STATUS=BLOCKED\nERROR_CATEGORY={type(exc).__name__}\nRUNTIME_BINDING=NOT_RUN\n", encoding="utf-8")
                 journal.finish("CONFIGURATION_VERIFICATION", "BLOCKED", evidence_id="openssl-configuration-verification.txt",
-                               error_category=type(exc).__name__)
+                               error_category=type(exc).__name__,
+                               diagnostic=f"{type(exc).__name__}: {exc or 'exception message is empty'}",
+                               traceback_text=traceback.format_exc(),
+                               diagnostic_roots=diagnostic_roots)
 
         # Official Canonical OVAL feeds are collected and freshness/hash-bound,
         # but their criteria are not interpreted by this project code. The gate

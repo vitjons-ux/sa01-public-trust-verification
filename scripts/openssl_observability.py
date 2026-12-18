@@ -101,7 +101,9 @@ class StageJournal:
 
     def finish(self, name: str, result: str, *, objects_checked: int = 0,
                evidence_id: str | None = None, error_category: str | None = None,
-               exit_code: int | None = None) -> None:
+               exit_code: int | None = None, diagnostic: str | None = None,
+               traceback_text: str | None = None,
+               diagnostic_roots: tuple[str, ...] = ()) -> None:
         if self.records[name]["status"] != "STARTED":
             raise ValueError("observability stage was not started")
         row = self.records[name]
@@ -114,6 +116,10 @@ class StageJournal:
             error_category=error_category,
             evidence_id=_merge_evidence(row.get("evidence_id"), evidence_id),
         )
+        if diagnostic is not None:
+            row["diagnostic"] = sanitize_diagnostic(diagnostic, diagnostic_roots)
+        if traceback_text is not None:
+            row["traceback"] = sanitize_diagnostic(traceback_text, diagnostic_roots)
         if self.current == name:
             self.current = None
         self.write()

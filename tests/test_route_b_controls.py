@@ -15,6 +15,7 @@ from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, depen
                                      resolve_static_graph, select_dependency_graph)
 from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status, oval_generator_timestamp,
                                       require_dataset_set, validate_evaluator_result, verifier_gate)
+from scripts.openssl_observability import StageJournal
 
 
 def payload(n=1):
@@ -181,6 +182,21 @@ class RouteBControls(unittest.TestCase):
 
 
 class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
+    def test_stage_failure_retains_sanitized_diagnostic_and_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = StageJournal(root / "stage-execution.json")
+            journal.start("CONFIGURATION_VERIFICATION", "configuration-proof.txt")
+            private_path = str(root / "runner-private" / "config.txt")
+            journal.finish("CONFIGURATION_VERIFICATION", "BLOCKED", error_category="RuntimeBlocked",
+                           diagnostic=f"RuntimeBlocked: invalid path {private_path}",
+                           traceback_text=f"Traceback (most recent call last):\n  File \"{private_path}\"",
+                           diagnostic_roots=(str(root),))
+            row = json.loads((root / "stage-execution.json").read_text(encoding="utf-8"))["stages"]["CONFIGURATION_VERIFICATION"]
+            self.assertIn("[RUNNER_PATH]", row["diagnostic"])
+            self.assertIn("[RUNNER_PATH]", row["traceback"])
+            self.assertNotIn(str(root), json.dumps(row))
+
     def test_oval_generator_timestamp_is_read_from_namespaced_generator(self):
         xml = (b'<oval_definitions xmlns="urn:oval:test"><generator><timestamp>'
                b'2026-12-18T06:00:00Z</timestamp></generator></oval_definitions>')
@@ -194,6 +210,14 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
         ):
             with self.subTest(xml=xml), self.assertRaises(AdvisoryBlocked):
                 oval_generator_timestamp(xml)
+
+    def test_oval_generator_timestamp_without_timezone_blocks_freshness(self):
+        now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
+                               "2026-12-18T06:00:00Z", "2026-12-18T06:00:00", "a" * 64,
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE")
+        with self.assertRaisesRegex(AdvisoryBlocked, "must include a timezone"):
+            dataset_status(record, now=now, max_age=timedelta(hours=24))
 
     def test_manifest_covers_files_created_after_status_collection(self):
         tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name)
