@@ -39,6 +39,44 @@ def load_json(path: Path, default):
         return default
 
 
+def evidence_fields(path: Path) -> dict[str, str]:
+    """Read a simple public evidence record without silently choosing duplicates."""
+    fields: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key in fields:
+            fields[key] = "AMBIGUOUS_DUPLICATE_FIELD"
+        else:
+            fields[key] = value
+    return fields
+
+
+def oval_freshness_details(evidence: Path) -> list[str]:
+    details = []
+    for name in ("cve", "usn"):
+        fields = evidence_fields(evidence / f"ubuntu-noble-{name}-oval.txt")
+        if not fields:
+            details.append(f"- `{name.upper()}`: evidence unavailable.")
+            continue
+        values = (
+            ("schema", fields.get("OVAL_SCHEMA_VERSIONS", "NOT_RECORDED")),
+            ("timestamp type", fields.get("GENERATOR_TIMESTAMP_TYPE", "NOT_RECORDED")),
+            ("generator timestamp", fields.get("GENERATOR_TIMESTAMP", "NOT_RECORDED")),
+            ("UTC interval", fields.get("GENERATION_UTC_INTERVAL", "NOT_RECORDED")),
+            ("freshness", fields.get("FRESHNESS", "NOT_RECORDED")),
+            ("blocker", fields.get("FRESHNESS_BLOCKER", "NONE_RECORDED")),
+        )
+        rendered = "; ".join(f"{label}=`{sanitize_diagnostic(value)}`" for label, value in values)
+        details.append(f"- `{name.upper()}`: {rendered}.")
+    return details
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--evidence", type=Path, required=True)
@@ -92,6 +130,8 @@ def main() -> int:
             sanitize_diagnostic(row.get("error_category") or ""),
             sanitize_diagnostic(row.get("evidence_id") or ""),
             sanitize_diagnostic(row.get("not_run_reason") or "")))
+    lines += ["", "## OVAL freshness detail", ""]
+    lines.extend(oval_freshness_details(evidence))
     failing = stages.get(first_blocker, {}) if first_blocker in STAGE_NAMES else {}
     diagnostic_path = evidence / "bridge-diagnostic.txt"
     bridge_diagnostic = diagnostic_path.read_text(encoding="utf-8", errors="replace") if diagnostic_path.is_file() else ""

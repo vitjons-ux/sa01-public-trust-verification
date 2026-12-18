@@ -16,7 +16,9 @@ from scripts.openssl_runtime import (ElfInfo, RuntimeBlocked, RuntimeFile, depen
 from scripts.openssl_advisory import (AdvisoryBlocked, DatasetRecord, dataset_status, oval_generator_timestamp,
                                       oval_document_metadata, timestamp_utc_interval, canonical_vex_disposition,
                                       require_dataset_set, validate_evaluator_result, verifier_gate)
-from scripts.openssl_profile import KMSProfileBlocked, inspect_bounded_kms_profile
+from scripts.openssl_profile import (KMSProfileBlocked, inspect_bounded_kms_profile,
+                                     bounded_kms_profile_evidence)
+from scripts.route_b_summary import oval_freshness_details
 from scripts.openssl_observability import StageJournal
 
 
@@ -224,20 +226,20 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
         self.assertEqual(dataset_status(record, now=now, max_age=timedelta(hours=24)),
                          "FRESH_WITH_HTTPS_AUTHENTICATION_LIMITATION")
 
-    def test_oval_timestamp_without_timezone_checks_entire_interval_and_blocks_future(self):
+    def test_oval_timestamp_without_timezone_interval_exceeds_freshness_envelope(self):
         now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
         record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
                                "2026-12-18T06:00:00Z", "2026-12-18T06:00:00", "a" * 64,
                                "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
-        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval reaches future"):
+        with self.assertRaisesRegex(AdvisoryBlocked, "uncertainty interval exceeds the configured freshness envelope"):
             dataset_status(record, now=now, max_age=timedelta(hours=24))
 
-    def test_oval_timestamp_without_timezone_checks_entire_interval_and_blocks_stale(self):
+    def test_oval_timestamp_without_timezone_cannot_be_made_fresh_by_nominal_time(self):
         now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
         record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
                                "2026-12-18T12:00:00Z", "2026-12-18T00:00:00", "a" * 64,
                                "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
-        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval is stale"):
+        with self.assertRaisesRegex(AdvisoryBlocked, "uncertainty interval exceeds the configured freshness envelope"):
             dataset_status(record, now=now, max_age=timedelta(hours=24))
 
     def test_oval_explicit_future_timestamp_blocks(self):
@@ -246,6 +248,14 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
                                "2026-12-18T06:00:00Z", "2026-12-18T06:06:00Z", "b" * 64,
                                "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
         with self.assertRaisesRegex(AdvisoryBlocked, "generation interval reaches future"):
+            dataset_status(record, now=now, max_age=timedelta(hours=24))
+
+    def test_oval_explicit_stale_timestamp_blocks(self):
+        now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
+        record = DatasetRecord("https://security-metadata.canonical.com/oval/com.ubuntu.noble.cve.oval.xml.bz2",
+                               "2026-12-18T06:00:00Z", "2026-12-17T05:59:00Z", "c" * 64,
+                               "HTTPS_OFFICIAL_SOURCE; NO_DETACHED_SIGNATURE", ("5.11.2",))
+        with self.assertRaisesRegex(AdvisoryBlocked, "generation interval is stale"):
             dataset_status(record, now=now, max_age=timedelta(hours=24))
 
     def test_oval_timezone_interval_uses_w3c_fourteen_hour_limit(self):
@@ -282,6 +292,64 @@ class OpenSSLRuntimeAndAdvisoryControls(unittest.TestCase):
             link.symlink_to(target)
             with self.assertRaises(KMSProfileBlocked):
                 inspect_bounded_kms_profile(link)
+
+    def test_bounded_profile_binds_builtin_default_provider_to_libcrypto(self):
+        from scripts.openssl_profile import PROFILE_BYTES
+        runtime_graph = [
+            {"path": "usr/bin/openssl", "package": "openssl", "version": "3.0.13-0ubuntu3.6",
+             "sha256": "a" * 64, "interpreter": "/lib64/ld-linux-x86-64.so.2"},
+            {"path": "usr/lib/x86_64-linux-gnu/libcrypto.so.3.0.13", "package": "libssl3t64",
+             "version": "3.0.13-0ubuntu3.6", "sha256": "b" * 64},
+            {"path": "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "package": "libc6",
+             "version": "2.39-0ubuntu8.4", "sha256": "c" * 64},
+        ]
+        provider_rows = [{"path": "usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so",
+                          "package": "libssl3t64", "version": "3.0.13-0ubuntu3.6", "sha256": "d" * 64}]
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "openssl-kms-minimal.cnf"
+            profile.write_bytes(PROFILE_BYTES)
+            evidence = bounded_kms_profile_evidence(profile, runtime_graph=runtime_graph,
+                                                    provider_rows=provider_rows)
+        self.assertIn("DEFAULT_PROVIDER=BUILT_IN_TO_AUTHENTICATED_LIBCRYPTO", evidence)
+        self.assertIn("LIBCRYPTO=usr/lib/x86_64-linux-gnu/libcrypto.so.3.0.13", evidence)
+        self.assertIn("OPENSSL_MODULES=UNSET", evidence)
+        self.assertIn("-provider default", evidence)
+        self.assertNotIn("-provider-path", evidence)
+
+    def test_bounded_profile_blocks_loadable_default_provider_ambiguity(self):
+        from scripts.openssl_profile import PROFILE_BYTES
+        runtime_graph = [
+            {"path": "usr/bin/openssl", "package": "openssl", "version": "3.0.13",
+             "sha256": "a" * 64, "interpreter": "/lib/ld-linux-x86-64.so.2"},
+            {"path": "usr/lib/x86_64-linux-gnu/libcrypto.so.3.0.13", "package": "libssl3t64",
+             "version": "3.0.13", "sha256": "b" * 64},
+            {"path": "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "package": "libc6",
+             "version": "2.39", "sha256": "c" * 64},
+        ]
+        providers = [{"path": "usr/lib/x86_64-linux-gnu/ossl-modules/default.so"}]
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "openssl-kms-minimal.cnf"
+            profile.write_bytes(PROFILE_BYTES)
+            with self.assertRaisesRegex(KMSProfileBlocked, "default.so"):
+                bounded_kms_profile_evidence(profile, runtime_graph=runtime_graph,
+                                              provider_rows=providers)
+
+    def test_oval_freshness_summary_exposes_each_feed_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            (evidence / "ubuntu-noble-cve-oval.txt").write_text(
+                "OVAL_SCHEMA_VERSIONS=5.12.1\nGENERATOR_TIMESTAMP_TYPE=xsd:dateTime\n"
+                "GENERATOR_TIMESTAMP=2026-12-18T08:00:00\nGENERATION_UTC_INTERVAL=[2026-12-17T18:00:00+00:00,2026-12-18T22:00:00+00:00]\n"
+                "FRESHNESS=BLOCKED\nFRESHNESS_BLOCKER=OVAL generation interval is stale\n", encoding="utf-8")
+            (evidence / "ubuntu-noble-usn-oval.txt").write_text(
+                "OVAL_SCHEMA_VERSIONS=5.12.1\nGENERATOR_TIMESTAMP_TYPE=xsd:dateTime\n"
+                "GENERATOR_TIMESTAMP=2026-12-18T09:00:00Z\nGENERATION_UTC_INTERVAL=[2026-12-18T09:00:00+00:00,2026-12-18T09:00:00+00:00]\n"
+                "FRESHNESS=FRESH_WITH_HTTPS_AUTHENTICATION_LIMITATION\n", encoding="utf-8")
+            details = oval_freshness_details(evidence)
+        self.assertEqual(len(details), 2)
+        self.assertIn("OVAL generation interval is stale", details[0])
+        self.assertIn("blocker=", details[0])
+        self.assertIn("FRESH_WITH_HTTPS_AUTHENTICATION_LIMITATION", details[1])
 
     def test_manifest_covers_files_created_after_status_collection(self):
         tmp = tempfile.TemporaryDirectory(); root = Path(tmp.name)

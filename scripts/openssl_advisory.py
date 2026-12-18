@@ -116,6 +116,13 @@ def dataset_status(record: DatasetRecord, *, now: datetime, max_age: timedelta) 
     retrieved_utc = retrieved.astimezone(timezone.utc)
     oldest_allowed = now_utc - max_age
     newest_allowed = now_utc + timedelta(minutes=5)
+    freshness_envelope = newest_allowed - oldest_allowed
+    uncertainty = generated_end - generated_start
+    if uncertainty > freshness_envelope:
+        raise AdvisoryBlocked(
+            "OVAL generation-time uncertainty interval exceeds the configured freshness envelope: "
+            f"uncertainty={uncertainty}; envelope={freshness_envelope}"
+        )
     if generated_start < oldest_allowed:
         raise AdvisoryBlocked(
             f"OVAL generation interval is stale: earliest={generated_start.isoformat()} oldest_allowed={oldest_allowed.isoformat()}"
