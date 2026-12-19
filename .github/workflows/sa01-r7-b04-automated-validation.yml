@@ -85,39 +85,3 @@ jobs:
           V03_RESULT: ${{ steps.v03.outputs.result }}
         run: |
           if ($env:V02_READY -ne 'true' -or $env:V03_RESULT -ne 'PASS_WITH_LIMITATIONS') { Write-Error 'SA-01 R7-B.04 remains blocked; inspect the uploaded evidence artifact.' }
-          try{$cp=Join-Path $ev 'CVE-2026-136567.json';$cr=Invoke-WebRequest -Uri 'https://cveawg.mitre.org/api/cve/CVE-2026-136567' -OutFile $cp -TimeoutSec 60;if($cr.StatusCode -ne 200){throw ('CVE API HTTP '+$cr.StatusCode)};$c=Get-Content -LiteralPath $cp -Raw|ConvertFrom-Json;$aff=@($c.containers.cna.affected|Where-Object{$_.product -eq '.NET 10.0 installed on Windows'});$r.advisory=[ordered]@{source='MITRE CVE API; Microsoft CNA';id=$c.cveMetadata.cveId;state=$c.cveMetadata.state;updated=$c.cveMetadata.dateUpdated;windows_affected=$aff;sha256=(Get-FileHash -LiteralPath $cp -Algorithm SHA256).Hash.ToLowerInvariant()};if($c.cveMetadata.state -ne 'PUBLISHED' -or $aff.Count -eq 0){Block 'CVE_2026_136567_RECORD_UNAVAILABLE_OR_SCHEMA_CHANGED'}}catch{Block ('ADVISORY_SOURCE '+$_.Exception.Message)}
-          Block 'ADVISORY_CLEARANCE_INCOMPLETE: no current complete advisory evaluation for the selected SDK, NuGet client, Windows runtime and package dependency closure; V-03 must remain blocked'
-          try{$api='https://api.github.com/repos/vitjons-ux/sa01-public-trust-verification/contents/.github/workflows/sa01-r7-b04-automated-validation.yml?ref='+$env:GITHUB_SHA;$wf=Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 45;$wb=[Convert]::FromBase64String(($wf.content -replace '\s',''));$wp=Join-Path $ev 'workflow-source.yml';[IO.File]::WriteAllBytes($wp,$wb);$r.workflow=[ordered]@{git_blob_sha=$wf.sha;sha256=(Get-FileHash -LiteralPath $wp -Algorithm SHA256).Hash.ToLowerInvariant()}}catch{Block ('WORKFLOW_HASH '+$_.Exception.Message)}
-          $r.blockers=@($script:blockers.ToArray());$ready=($script:blockers.Count -eq 0);$r.v03=if($ready){'CONDITIONALLY_READY'}else{'NOT_RUN_FAIL_CLOSED'};$r.completed_utc=[DateTime]::UtcNow.ToString('o');Save (Join-Path $ev 'v02-result.json') ($r|ConvertTo-Json -Depth 14);Add-Content $env:GITHUB_OUTPUT ('ready='+$ready.ToString().ToLowerInvariant());Add-Content $env:GITHUB_OUTPUT ('blocker_count='+$script:blockers.Count)
-      - name: V-03 NuGet signature verification
-        id: v03
-        if: steps.v02.outputs.ready == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop';$base=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$ev=Join-Path $base 'evidence';$pkg=Get-ChildItem -LiteralPath (Join-Path $base 'inputs\r7b03') -Filter '*.nupkg' -File -Recurse|Select-Object -First 1;$dot=(Get-Command dotnet.exe -ErrorAction Stop).Source;$cfg=Join-Path $base 'nuget.config';[IO.File]::WriteAllText($cfg,'<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear /></packageSources><config><add key="signatureValidationMode" value="require" /></config></configuration>',[Text.UTF8Encoding]::new($false));$outp=Join-Path $ev 'v03-stdout.txt';$errp=Join-Path $ev 'v03-stderr.txt';& $dot nuget verify $pkg.FullName --all --verbosity diagnostic --configfile $cfg 1> $outp 2> $errp;$code=$LASTEXITCODE;$all=(Get-Content $outp -Raw -ErrorAction SilentlyContinue)+[Environment]::NewLine+(Get-Content $errp -Raw -ErrorAction SilentlyContinue);$explicit=($all -match '(?i)(signature verification succeeded|signature is valid|verified signature|signature verified)');$signer=($all -match '(?i)Microsoft Corporation');$timestamp=($all -match '(?i)Timestamp Certificate');$chain=($all -match '(?i)Certificate chain Information');$rev=($all -match '(?i)Certificate revocation URLs') -and ($all -notmatch '(?i)(revocation.{0,40}(unknown|offline|unavailable|failed)|unable to.{0,30}revocation|could not.{0,30}revocation)');$warning=($all -match '(?im)^.*\bwarning\b.*$|\bNU30\d\d\b');$status=if($code -eq 0 -and $explicit -and $signer -and $timestamp -and $chain -and $rev -and -not $warning){'PASS_WITH_LIMITATIONS'}else{'BLOCKED_PENDING_EVIDENCE'};[ordered]@{command='dotnet nuget verify <NUPKG> --all --verbosity diagnostic --configfile <isolated config>';exit_code=$code;stdout_sha256=(Get-FileHash $outp -Algorithm SHA256).Hash.ToLowerInvariant();stderr_sha256=(Get-FileHash $errp -Algorithm SHA256).Hash.ToLowerInvariant();explicit_success=$explicit;signer_text=$signer;timestamp_details=$timestamp;chain_details=$chain;revocation_details=$rev;warnings=$warning;result=$status}|ConvertTo-Json -Depth 6|Set-Content (Join-Path $ev 'v03-result.json') -Encoding utf8;Add-Content $env:GITHUB_OUTPUT ('result='+$status)
-      - name: Consolidated summary and SHA256SUMS
-        if: always()
-        shell: pwsh
-        env:
-          V02_READY: ${{ steps.v02.outputs.ready }}
-          V02_BLOCKERS: ${{ steps.v02.outputs.blocker_count }}
-          V03_RESULT: ${{ steps.v03.outputs.result }}
-          V03_OUTCOME: ${{ steps.v03.outcome }}
-        run: |
-          $b=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$e=Join-Path $b 'evidence';New-Item -ItemType Directory -Force -Path $e|Out-Null;$s=if($env:V03_RESULT){$env:V03_RESULT}else{'NOT_RUN_FAIL_CLOSED'};$lines=@('# SA01 R7-B04 V-02/V-03 result','',('Run ID: '+$env:GITHUB_RUN_ID),('Commit: '+$env:GITHUB_SHA),('V-02 ready: '+$env:V02_READY),('V-02 blockers: '+$env:V02_BLOCKERS),('V-03 step: '+$env:V03_OUTCOME),('V-03 result: '+$s),'','A skipped V-03 is not a signature verification result. See v02-result.json and captured evidence.');[IO.File]::WriteAllLines((Join-Path $e 'SUMMARY.md'),$lines,[Text.UTF8Encoding]::new($false));$sum=Join-Path $e 'SHA256SUMS';$fs=Get-ChildItem -LiteralPath $b -File -Recurse|Where-Object{$_.FullName -ne $sum}|Sort-Object FullName;$rows=foreach($f in $fs){$h=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$rel=$f.FullName.Substring($b.Length).TrimStart('\','/').Replace('\','/');$h+'  '+$rel};[IO.File]::WriteAllLines($sum,$rows,[Text.UTF8Encoding]::new($false))
-      - name: Upload consolidated evidence artifact
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: sa01-r7-b04-v02-v03-${{ github.run_id }}
-          path: ${{ runner.temp }}/sa01-r7-b04
-          if-no-files-found: error
-          retention-days: 90
-      - name: Fail closed if acceptance is incomplete
-        if: always()
-        shell: pwsh
-        env:
-          V02_READY: ${{ steps.v02.outputs.ready }}
-          V03_RESULT: ${{ steps.v03.outputs.result }}
-        run: |
-          if ($env:V02_READY -ne 'true' -or $env:V03_RESULT -ne 'PASS_WITH_LIMITATIONS') { Write-Error 'SA-01 R7-B.04 remains blocked; inspect the uploaded evidence artifact.' }
