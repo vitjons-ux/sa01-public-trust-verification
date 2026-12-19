@@ -209,6 +209,31 @@ function ConvertTo-StrictUtc([string]$Value,[string]$Label) {
   if([string]::IsNullOrWhiteSpace($Value) -or -not [DateTimeOffset]::TryParse($Value,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$parsed)){throw ($Label+' timestamp missing or invalid')}
   return $parsed.ToUniversalTime()
 }
+function Get-TextSnapshotFreshness {
+  param([string]$ResponseDateUtc,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow,[double]$MaximumAgeMinutes=1445.0)
+  $date=[DateTimeOffset]::MinValue
+  if([string]::IsNullOrWhiteSpace($ResponseDateUtc) -or -not [DateTimeOffset]::TryParse($ResponseDateUtc,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::AssumeUniversal,[ref]$date)){return [pscustomobject]@{Result='BLOCKED';FailedPhase='TIMESTAMP_PARSE';AgeMinutes=$null;Rationale='HTTP response Date missing or invalid'}}
+  $age=($NowUtc-$date.ToUniversalTime()).TotalMinutes
+  if($age -lt -5 -or $age -gt $MaximumAgeMinutes){return [pscustomobject]@{Result='BLOCKED';FailedPhase='FRESHNESS_VALIDATION';AgeMinutes=[Math]::Round($age,2);Rationale='HTTP response Date is outside freshness window'}}
+  return [pscustomobject]@{Result='PASS';FailedPhase=$null;AgeMinutes=[Math]::Round($age,2);Rationale='HTTP response Date is within freshness window'}
+}
+function Get-SanitizedExceptionMessage {
+  param([Parameter(Mandatory=$true)][System.Exception]$Exception)
+  $message=[string]$Exception.Message
+  $message=[regex]::Replace($message,'https?://[^\s"''<>]+','<url>')
+  $message=[regex]::Replace($message,'[\r\n\t\x00-\x1f]+',' ')
+  $message=[regex]::Replace($message,'\s+',' ').Trim()
+  if($message.Length -gt 240){$message=$message.Substring(0,240)}
+  return $message
+}
+function Get-NuGetVerifierVersionFromDeps {
+  param([Parameter(Mandatory=$true)][object]$Deps)
+  if($Deps.libraries -isnot [System.Collections.IDictionary]){throw 'NuGet verifier deps manifest libraries missing'}
+  $versionsFound=[Collections.Generic.List[string]]::new()
+  foreach($libraryKey in $Deps.libraries.Keys){if([string]$libraryKey -match '^(?i:NuGet\.CommandLine\.XPlat)/(?<version>[^/]+)$'){$version=[string]$Matches.version;$null=ConvertTo-ComparableVersion $version;$versionsFound.Add($version)|Out-Null}}
+  if($versionsFound.Count -ne 1){throw 'NuGet.CommandLine.XPlat exact version is not unique in deps manifest'}
+  return $versionsFound[0]
+}
 function Get-NuGetIndexModel {
   param([object]$Index,[string]$IndexSha256,[string]$ResponseDateUtc,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow)
   if($Index -isnot [array] -or @($Index).Count -lt 1 -or @($Index).Count -gt 16 -or $IndexSha256 -notmatch '^[a-fA-F0-9]{64}$'){throw 'NuGet index shape or digest invalid'}
@@ -231,7 +256,7 @@ function Get-NuGetEffectiveSnapshot {
   param([object]$Before,[object]$After,[object[]]$Pages,[string]$BaselineUpdateUtc='2026-12-19T09:23:53Z',[string]$BaselineUpdateSha256='44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow)
   $null=Assert-NuGetIndexStable $Before $After;if(@($Pages).Count -ne @($Before.Entries).Count){throw 'NuGet page set incomplete'}
   $byName=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);foreach($page in $Pages){if($byName.ContainsKey([string]$page.Name)){throw 'NuGet duplicate downloaded page'};$byName[[string]$page.Name]=$page}
-  $merged=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$evidence=[Collections.Generic.List[object]]::new()
+  $merged=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$recordIdentity=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$severityByRange=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$evidence=[Collections.Generic.List[object]]::new()
   foreach($entry in $Before.Entries){
     if(-not $byName.ContainsKey($entry.Name)){throw ('NuGet page missing: '+$entry.Name)};$page=$byName[$entry.Name]
     if($page.Uri -cne $entry.Uri -or $page.UpdatedUtc -cne $entry.UpdatedUtc -or $page.Result -cne 'PASS' -or $page.Sha256 -notmatch '^[a-f0-9]{64}$' -or $null -eq $page.Data){throw ('NuGet page binding/schema/digest failure: '+$entry.Name)}
@@ -241,7 +266,16 @@ function Get-NuGetEffectiveSnapshot {
       $packagePairs=@();if($page.Data -is [Collections.IDictionary]){$packagePairs=@($page.Data.Keys|ForEach-Object{[pscustomobject]@{Name=[string]$_;Value=$page.Data[$_]}})}else{$packagePairs=@($page.Data.PSObject.Properties|ForEach-Object{[pscustomobject]@{Name=$_.Name;Value=$_.Value}})}
       foreach($prop in $packagePairs){$id=[string]$prop.Name;if(-not $id -or $id -cne $id.ToLowerInvariant() -or $pageMap.ContainsKey($id)){throw ('NuGet package key invalid or duplicate: '+$id)};if($prop.Value -isnot [array]){throw ('NuGet advisory value is not an array: '+$id)};$clean=[Collections.Generic.List[object]]::new();foreach($v in $prop.Value){$severity=0;$url=[string]$v.url;$range=[string]$v.versions;$u=$null;if(-not $url -or -not $range -or -not[int]::TryParse([string]$v.severity,[ref]$severity) -or $severity -lt 0 -or $severity -gt 3 -or -not[uri]::TryCreate($url,[UriKind]::Absolute,[ref]$u) -or $u.Scheme -ne 'https' -or $u.UserInfo){throw ('NuGet advisory record invalid: '+$id)};$clean.Add([pscustomobject]@{url=$u.AbsoluteUri;versions=$range;severity=$severity})|Out-Null};$pageMap[$id]=@($clean.ToArray())}
     }else{throw ('NuGet page is not a vulnerability dictionary: '+$entry.Name)}
-    foreach($id in $pageMap.Keys){if(-not $merged.ContainsKey($id)){$merged[$id]=[Collections.Generic.List[object]]::new()};foreach($v in $pageMap[$id]){$same=@($merged[$id]|Where-Object{$_.url -ceq $v.url});if($same.Count -gt 0 -and @($same|Where-Object{$_.versions -cne $v.versions -or $_.severity -ne $v.severity}).Count -gt 0){throw ('conflicting NuGet snapshots for '+$id+' '+$v.url)};if($same.Count -eq 0){$merged[$id].Add($v)|Out-Null}}}
+    foreach($id in $pageMap.Keys){
+      if(-not $merged.ContainsKey($id)){$merged[$id]=[Collections.Generic.List[object]]::new()}
+      foreach($v in $pageMap[$id]){
+        $rangeKey=$id.ToLowerInvariant()+'|'+$v.url.ToLowerInvariant()+'|'+([string]$v.versions).Trim()
+        if($severityByRange.ContainsKey($rangeKey) -and [int]$severityByRange[$rangeKey] -ne [int]$v.severity){throw ('conflicting NuGet severity for '+$id+' '+$v.url+' '+$v.versions)}
+        if(-not $severityByRange.ContainsKey($rangeKey)){$severityByRange[$rangeKey]=[int]$v.severity}
+        $recordKey=$rangeKey+'|'+[string]$v.severity
+        if($recordIdentity.Add($recordKey)){$merged[$id].Add([pscustomobject]@{url=[string]$v.url;versions=([string]$v.versions).Trim();severity=[int]$v.severity})|Out-Null}
+      }
+    }
     $evidence.Add([pscustomobject]@{name=$entry.Name;uri=$entry.Uri;updated_utc=$entry.UpdatedUtc;sha256=$page.Sha256.ToLowerInvariant()})|Out-Null
   }
   $update=@($Before.Entries|Where-Object{$_.Name -ieq 'update'})[0];$updatePage=$byName[$update.Name];$baseline=ConvertTo-StrictUtc $BaselineUpdateUtc 'accepted NuGet update baseline'
@@ -250,27 +284,40 @@ function Get-NuGetEffectiveSnapshot {
   $indexAge=$After.ResponseAgeMinutes;$updateAge=($NowUtc-$update.Updated).TotalMinutes
   if($indexAge -lt -5 -or $indexAge -gt 1445 -or $updateAge -lt -5 -or $updateAge -gt 1445){throw 'NuGet effective index/update stream is stale or future'}
   $base=@($Before.Entries|Where-Object{$_.Name -ieq 'base'})[0];$hashInput=[Text.UTF8Encoding]::new($false).GetBytes(([string]$Before.IndexSha256+'|'+(($evidence|Sort-Object name|ForEach-Object{$_.name+':'+$_.sha256}) -join '|')));$sourceHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($hashInput)).ToLowerInvariant()
-  return [pscustomobject]@{Map=$merged;IndexSha256=$Before.IndexSha256;Pages=@($evidence.ToArray());BaseAgeMinutes=($NowUtc-$base.Updated).TotalMinutes;UpdateAgeMinutes=$updateAge;IndexResponseAgeMinutes=$indexAge;EffectiveAgeMinutes=[Math]::Max($indexAge,$updateAge);CombinedSha256=$sourceHash;Result='PASS'}
+  $finalMap=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);foreach($packageId in $merged.Keys){$finalMap[$packageId]=@($merged[$packageId].ToArray())}
+  return [pscustomobject]@{Map=$finalMap;IndexSha256=$Before.IndexSha256;Pages=@($evidence.ToArray());BaseAgeMinutes=($NowUtc-$base.Updated).TotalMinutes;UpdateAgeMinutes=$updateAge;IndexResponseAgeMinutes=$indexAge;EffectiveAgeMinutes=[Math]::Max($indexAge,$updateAge);CombinedSha256=$sourceHash;Result='PASS'}
 }
 function Get-WindowsCumulativeFixDisposition {
-  param([string[]]$RequiredFixIds,[object[]]$EvidenceRows,[string]$InstalledBuild,[string]$InstalledKb,[string]$Product='Windows Server 2022',[string]$Architecture='x64',[string]$ServicingBranch='LTSC')
-  if($null -eq $RequiredFixIds -or @($RequiredFixIds).Count -eq 0){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();Rationale='no CVRF remediation KB is mapped to exact product'}}
-  if($InstalledBuild -notmatch '^20348\.\d+$' -or $InstalledKb -notmatch '^KB\d{6,8}$' -or $Product -cne 'Windows Server 2022' -or $Architecture -cne 'x64' -or $ServicingBranch -cne 'LTSC'){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();Rationale='installed Windows product/architecture/branch/build not fully bound'}}
-  $current=@($EvidenceRows|Where-Object{$_.kb -ieq $InstalledKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.build -ceq $InstalledBuild -and $_.cumulative -ceq 'YES'})
-  if($current.Count -ne 1 -or $current[0].source_sha256 -notmatch '^[a-f0-9]{64}$' -or -not $current[0].source_url){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();Rationale='installed cumulative update lacks unique official evidence'}}
-  $resolved=[Collections.Generic.List[object]]::new()
-  foreach($fix in @($RequiredFixIds|Select-Object -Unique)){
-    if($fix -notmatch '^KB\d{6,8}$'){return [pscustomobject]@{Status='UNKNOWN';Evidence=@($resolved.ToArray());Rationale='invalid CVRF remediation identifier'}}
-    if($fix -ieq $InstalledKb){$resolved.Add([pscustomobject]@{required_kb=$fix;path=@($InstalledKb);source_url=$current[0].source_url})|Out-Null;continue}
-    $targets=@($EvidenceRows|Where-Object{$_.kb -ieq $fix -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'})
-    if($targets.Count -ne 1 -or $targets[0].source_sha256 -notmatch '^[a-f0-9]{64}$' -or -not $targets[0].source_url){return [pscustomobject]@{Status='UNKNOWN';Evidence=@($resolved.ToArray());Rationale=('required KB lacks unique same-product cumulative evidence: '+$fix)}}
-    $q=[Collections.Generic.Queue[string]]::new();$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$q.Enqueue($InstalledKb);$found=$false;$path=[Collections.Generic.List[string]]::new()
-    while($q.Count -gt 0 -and -not $found){$node=$q.Dequeue();if(-not $seen.Add($node)){continue};$path.Add($node)|Out-Null;if($node -ieq $fix){$found=$true;break};$nodes=@($EvidenceRows|Where-Object{$_.kb -ieq $node -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($nodes.Count -ne 1){continue};foreach($parent in @($nodes[0].includes_kbs)){if([string]$parent -match '^KB\d{6,8}$'){$q.Enqueue([string]$parent)}}
+  param([string[]]$RequiredFixIds,[object[]]$EvidenceRows,[string]$InstalledBuild,[string]$InstalledKb,[string]$Product='Windows Server 2022',[string]$Architecture='x64',[string]$ServicingBranch='LTSC',[object[]]$AlternativeFixGroups=@())
+  if($InstalledBuild -notmatch '^20348\.\d+$' -or $InstalledKb -notmatch '^KB\d{6,8}$' -or $Product -cne 'Windows Server 2022' -or $Architecture -cne 'x64' -or $ServicingBranch -cne 'LTSC'){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();RemediationGroups=@();Rationale='installed Windows product/architecture/branch/build not fully bound'}}
+  $current=@($EvidenceRows|Where-Object{$_.kb -ieq $InstalledKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.build -ceq $InstalledBuild -and $_.cumulative -ceq 'YES' -and $_.source_sha256 -match '^[a-f0-9]{64}$' -and $_.source_url})
+  if($current.Count -ne 1){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();RemediationGroups=@();Rationale='installed cumulative update lacks unique official evidence'}}
+  $groups=[Collections.Generic.List[object]]::new()
+  if($AlternativeFixGroups -and @($AlternativeFixGroups).Count -gt 0){foreach($group in $AlternativeFixGroups){$ids=@($group.required_fix_ids|ForEach-Object{([string]$_).ToUpperInvariant()}|Select-Object -Unique);$groups.Add([pscustomobject]@{group_id=[string]$group.group_id;relation='ALTERNATIVE_REMEDIATION';required_fix_ids=$ids;description=[string]$group.description;source_basis='one distinct CVRF Vendor Fix remediation record'})|Out-Null}}
+  elseif($RequiredFixIds -and @($RequiredFixIds).Count -gt 0){$ids=@($RequiredFixIds|ForEach-Object{([string]$_).ToUpperInvariant()}|Select-Object -Unique);$groups.Add([pscustomobject]@{group_id='CVRF-CUMULATIVE-REQUIRED';relation='CUMULATIVE_REQUIRED';required_fix_ids=$ids;description='All remediation identifiers in this obligation must be evidenced';source_basis='explicit caller-supplied conjunctive requirement'})|Out-Null}
+  if($groups.Count -eq 0){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();RemediationGroups=@();Rationale='no CVRF remediation KB is mapped to exact product'}}
+  $groupResults=[Collections.Generic.List[object]]::new()
+  foreach($group in $groups){
+    $groupEvidence=[Collections.Generic.List[object]]::new();$groupStatus='FIXED';$fixes=@($group.required_fix_ids)
+    if($fixes.Count -eq 0){$groupStatus='UNKNOWN'}
+    foreach($fix in $fixes){
+      if($fix -notmatch '^KB\d{6,8}$'){$groupStatus='UNKNOWN';break}
+      $targets=@($EvidenceRows|Where-Object{$_.kb -ieq $fix -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES' -and $_.source_sha256 -match '^[a-f0-9]{64}$' -and $_.source_url})
+      if($targets.Count -ne 1){$groupStatus='UNKNOWN';$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='UNKNOWN';reason='required remediation KB lacks unique same-product official evidence'})|Out-Null;break}
+      if($fix -ieq $InstalledKb){$pathIds=@($InstalledKb)}else{
+        $q=[Collections.Generic.Queue[object]]::new();$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$q.Enqueue([pscustomobject]@{kb=$InstalledKb;path=@($InstalledKb)});$pathIds=$null
+        while($q.Count -gt 0 -and $null -eq $pathIds){$state=$q.Dequeue();$nodeKb=[string]$state.kb;if(-not $seen.Add($nodeKb)){continue};$nodes=@($EvidenceRows|Where-Object{$_.kb -ieq $nodeKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES' -and $_.source_sha256 -match '^[a-f0-9]{64}$' -and $_.source_url});if($nodes.Count -ne 1){continue};foreach($parent in @($nodes[0].includes_kbs)){if([string]$parent -match '^KB\d{6,8}$'){$nextPath=@($state.path)+@([string]$parent);if([string]$parent -ieq $fix){$pathIds=$nextPath;break};$q.Enqueue([pscustomobject]@{kb=[string]$parent;path=$nextPath})}}}
+        if($null -eq $pathIds){$groupStatus='UNKNOWN';$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='UNKNOWN';reason=('no evidence path from '+$InstalledKb+' to '+$fix)})|Out-Null;break}
+      }
+      $pathNodes=[Collections.Generic.List[object]]::new();$pathEdges=[Collections.Generic.List[object]]::new()
+      foreach($nodeKb in $pathIds){$node=@($EvidenceRows|Where-Object{$_.kb -ieq $nodeKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($node.Count -ne 1){$groupStatus='UNKNOWN';break};$pathNodes.Add([pscustomobject]@{kb=[string]$node[0].kb;build=[string]$node[0].build;source_url=[string]$node[0].source_url;source_sha256=[string]$node[0].source_sha256;support_sha256=[string]$node[0].support_sha256;catalog_sha256=[string]$node[0].catalog_sha256;release_history_sha256=[string]$node[0].release_history_sha256;includes_kbs=@($node[0].includes_kbs)})|Out-Null}
+      for($i=0;$i -lt ($pathIds.Count-1);$i++){$from=@($EvidenceRows|Where-Object{$_.kb -ieq $pathIds[$i] -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($from.Count -ne 1 -or @($from[0].includes_kbs|Where-Object{$_ -ieq $pathIds[$i+1]}).Count -ne 1){$groupStatus='UNKNOWN';break};$pathEdges.Add([pscustomobject]@{from_kb=[string]$pathIds[$i];relation='includes_kb';to_kb=[string]$pathIds[$i+1];source_sha256=[string]$from[0].source_sha256;source_url=[string]$from[0].source_url})|Out-Null}
+      if($groupStatus -ne 'FIXED'){break};$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='FIXED';path=@($pathIds);path_nodes=@($pathNodes.ToArray());path_edges=@($pathEdges.ToArray())})|Out-Null
     }
-    if(-not $found){return [pscustomobject]@{Status='UNKNOWN';Evidence=@($resolved.ToArray());Rationale=('no authenticated supersedence path from '+$InstalledKb+' to '+$fix)}}
-    $resolved.Add([pscustomobject]@{required_kb=$fix;path=@($path.ToArray());source_url=$targets[0].source_url})|Out-Null
+    $groupResults.Add([pscustomobject]@{group_id=$group.group_id;relation=$group.relation;required_fix_ids=@($group.required_fix_ids);status=$groupStatus;evidence=@($groupEvidence.ToArray());source_basis=$group.source_basis})|Out-Null
   }
-  return [pscustomobject]@{Status='FIXED';Evidence=@($resolved.ToArray());Rationale='all per-CVE fixes are installed or reachable by exact cumulative supersedence evidence'}
+  $accepted=@($groupResults|Where-Object{$_.status -eq 'FIXED'});$resultEvidence=if($accepted.Count){@($accepted[0].evidence)}else{@($groupResults|ForEach-Object{$_.evidence})};$status=if($accepted.Count){'FIXED'}else{'UNKNOWN'}
+  return [pscustomobject]@{Status=$status;Evidence=$resultEvidence;RemediationGroups=@($groupResults.ToArray());Rationale=if($accepted.Count){'at least one complete alternative remediation group is evidenced; every KB within that group has a verified product/build/architecture/branch path'}else{'no complete remediation group has an authenticated installed cumulative-fix path'};InstalledKb=$InstalledKb;InstalledBuild=$InstalledBuild;Product=$Product;Architecture=$Architecture;ServicingBranch=$ServicingBranch}
 }
 function Get-DotNetCveReleaseMap {
   param([object[]]$Evidence,[string]$SourceSha256)
@@ -328,16 +375,17 @@ function Get-CvrfAdvisoryAssessment {
     $cveNode=$vulnerability.SelectSingleNode("./*[local-name()='CVE']");$advisoryId=if($cveNode){([string]$cveNode.InnerText).Trim()}else{'UNKNOWN'}
     foreach($statusNode in $vulnerability.SelectNodes("./*[local-name()='ProductStatuses']/*[local-name()='Status']")){
       $matched=$false;foreach($productNode in $statusNode.SelectNodes("./*[local-name()='ProductID']")){if($target.Contains([string]$productNode.InnerText)){$matched=$true;break}};if(-not $matched){continue};$matchedRows++
-      $affectedStatus=[string]$statusNode.GetAttribute('Type');$requiredFixes=[Collections.Generic.List[string]]::new()
+      $affectedStatus=[string]$statusNode.GetAttribute('Type');$requiredFixes=[Collections.Generic.List[string]]::new();$remediationGroups=[Collections.Generic.List[object]]::new();$remediationIndex=0
       foreach($remediation in $vulnerability.SelectNodes("./*[local-name()='Remediations']/*[local-name()='Remediation']")){
-        if($remediation.GetAttribute('Type') -ne 'Vendor Fix'){continue};$remMatches=$false;foreach($productNode in $remediation.SelectNodes("./*[local-name()='ProductID']")){if($target.Contains([string]$productNode.InnerText)){$remMatches=$true;break}};if(-not $remMatches){continue}
-        $description=$remediation.SelectSingleNode("./*[local-name()='Description']");$url=$remediation.SelectSingleNode("./*[local-name()='URL']");$fixText='';if($description){$fixText=[string]$description.InnerText};if($url){$fixText+=' '+[string]$url.InnerText}
-        foreach($match in [regex]::Matches($fixText,'(?i)\bKB\s*(?<id>\d{6,8})\b')){$requiredFixes.Add(('KB'+$match.Groups['id'].Value))|Out-Null}
+        if($remediation.GetAttribute('Type') -ne 'Vendor Fix'){continue};$remMatches=$false;foreach($productNode in $remediation.SelectNodes("./*[local-name()='ProductID']")){if($target.Contains([string]$productNode.InnerText)){$remMatches=$true;break}};if(-not $remMatches){continue};$remediationIndex++
+        $description=$remediation.SelectSingleNode("./*[local-name()='Description']");$url=$remediation.SelectSingleNode("./*[local-name()='URL']");$fixText='';if($description){$fixText=[string]$description.InnerText};if($url){$fixText+=' '+[string]$url.InnerText};$groupFixes=[Collections.Generic.List[string]]::new()
+        foreach($match in [regex]::Matches($fixText,'(?i)\bKB\s*(?<id>\d{6,8})\b')){$kb='KB'+$match.Groups['id'].Value;if(-not $groupFixes.Contains($kb)){$groupFixes.Add($kb)|Out-Null};if(-not $requiredFixes.Contains($kb)){$requiredFixes.Add($kb)|Out-Null}}
+        if($groupFixes.Count -gt 0){$remediationGroups.Add([pscustomobject]@{group_id=('CVRF-'+$advisoryId+'-REMEDIATION-'+$remediationIndex);required_fix_ids=@($groupFixes.ToArray());description=$fixText})|Out-Null}
       }
       $required=@($requiredFixes|Select-Object -Unique);$fixed=$null;$disposition=$null
       if($ComponentKind -eq 'WindowsServer2022'){
         if($affectedStatus -match '^(?i:Known Not Affected|Not Affected|Known Not Applicable)$'){$disposition=[pscustomobject]@{Status='NOT_APPLICABLE_WITH_EVIDENCE';Evidence=@();Rationale='authoritative CVRF status explicitly excludes exact Windows product'}}
-        elseif($affectedStatus -match '^(?i:Known Affected|First Affected|Known Affected, Fixed|Affected)$'){$disposition=Get-WindowsCumulativeFixDisposition -RequiredFixIds $required -EvidenceRows $WindowsFixEvidence -InstalledBuild $InstalledWindowsBuild -InstalledKb $InstalledWindowsKb -Product $WindowsProduct -Architecture $WindowsArchitecture -ServicingBranch $WindowsServicingBranch}
+        elseif($affectedStatus -match '^(?i:Known Affected|First Affected|Known Affected, Fixed|Affected)$'){$disposition=Get-WindowsCumulativeFixDisposition -RequiredFixIds $required -AlternativeFixGroups @($remediationGroups.ToArray()) -EvidenceRows $WindowsFixEvidence -InstalledBuild $InstalledWindowsBuild -InstalledKb $InstalledWindowsKb -Product $WindowsProduct -Architecture $WindowsArchitecture -ServicingBranch $WindowsServicingBranch}
         else{$disposition=[pscustomobject]@{Status='UNKNOWN';Evidence=@();Rationale='CVRF Windows product status is absent or unrecognized'}}
         $fixed=if($required.Count){$required -join ','}else{$null}
       }elseif($ComponentKind -in @('DotNetSdk','DotNetRuntime','NuGetVerifier')){
@@ -355,7 +403,7 @@ function Get-CvrfAdvisoryAssessment {
       }
       $range='CVRF product status: '+$affectedStatus+'; per-component remediation required'
       if($advisoryId -notmatch '^CVE-\d{4}-\d{4,}$'){$disposition=[pscustomobject]@{Status='UNKNOWN';Rationale='CVRF advisory identifier is missing or invalid'}}
-      $rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id=$advisoryId;affected_range=$range;required_fix_ids=$required;fixed_version=$fixed;status=$disposition.Status;source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale=$disposition.Rationale;supersedence_evidence=if($ComponentKind -eq 'WindowsServer2022'){@($disposition.Evidence)}else{$null};source_url='Microsoft MSRC CVRF'})|Out-Null
+      $rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id=$advisoryId;affected_range=$range;required_fix_ids=$required;fixed_version=$fixed;status=$disposition.Status;source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale=$disposition.Rationale;remediation_groups=if($ComponentKind -eq 'WindowsServer2022'){@($disposition.RemediationGroups)}else{$null};supersedence_evidence=if($ComponentKind -eq 'WindowsServer2022'){@($disposition.Evidence)}else{$null};source_url='Microsoft MSRC CVRF'})|Out-Null
     }
   }
   if($matchedRows -eq 0){$rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id='NONE_REPORTED';affected_range='Complete CVRF product-status scan contains no matching affected product record';fixed_version=$null;status='NOT_APPLICABLE_WITH_EVIDENCE';source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale='exact product ID checked in the complete CVRF';source_url='Microsoft MSRC CVRF'})|Out-Null}
@@ -408,26 +456,29 @@ function Get-WindowsSupportKbEvidence {
 }
 
 function Get-DotNetCveReleaseNoteEvidence {
-  param([string]$Markdown,[string]$CveId,[object]$ReleaseEntry,[string]$SelectedSdkVersion,[string]$SourceSha256,[string]$SourceUrl)
+  param([string]$Markdown,[string]$CveId,[object]$ReleaseEntry,[string]$SelectedSdkVersion,[string]$SourceSha256,[string]$SourceUrl,[string]$SelectedNuGetVersion)
   if($CveId -notmatch '^CVE-\d{4}-\d{4,}$' -or $SourceSha256 -notmatch '^[a-f0-9]{64}$' -or $SourceUrl -notmatch '^https://raw\.githubusercontent\.com/dotnet/core/'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release-note identity or source not trusted'}}
   $lines=@($Markdown -split '\r?\n'|Where-Object{$_ -match [regex]::Escape($CveId)})
   if($lines.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release note does not contain exactly one CVE description'}}
   $line=[string]$lines[0];$scopes=[Collections.Generic.List[string]]::new()
-  if($line -match '(?i)NuGet Client|\.NET SDK'){$scopes.Add('DotNetSdk')|Out-Null}
-  if($line -match '(?i)\.NET runtime'){$scopes.Add('DotNetRuntime')|Out-Null}
+  if($line -match '(?i)NuGet\s+Client'){$scopes.Add('NuGetVerifier')|Out-Null}
+  if($line -match '(?i)\.NET\s+SDK'){$scopes.Add('DotNetSdk')|Out-Null}
+  if($line -match '(?i)\.NET\s+runtime'){$scopes.Add('DotNetRuntime')|Out-Null}
   if($line -match '(?i)ASP\.NET Core' -and $scopes.Count -eq 0){$scopes.Add('OutsideVerifierRuntime')|Out-Null}
   if($scopes.Count -eq 0){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='official release note does not identify exact verifier-runtime component scope';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
-  $sdkFixed=$null;$runtimeFixed=$null
+  $sdkFixed=$null;$runtimeFixed=$null;$nugetFixed=$null
   if($scopes -contains 'DotNetSdk'){
     if($SelectedSdkVersion -notmatch '^\d+\.\d+\.\d+$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='selected SDK version is not comparable'}}
-    $selected=[version]$SelectedSdkVersion;$band=[math]::Floor($selected.Build/100)
-    $candidates=@($ReleaseEntry.sdks|Where-Object{$_.version -match '^\d+\.\d+\.\d+$' -and [math]::Floor(([version]$_.version).Build/100) -eq $band})
+    $selected=[version]$SelectedSdkVersion;$band=[math]::Floor($selected.Build/100);$candidates=@($ReleaseEntry.sdks|Where-Object{$_.version -match '^\d+\.\d+\.\d+$' -and [math]::Floor(([version]$_.version).Build/100) -eq $band})
     if($candidates.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release metadata has no unique SDK fixed version in selected feature band';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
     $sdkFixed=[string]$candidates[0].version;$null=ConvertTo-ComparableVersion $sdkFixed
   }
-  if($scopes -contains 'DotNetRuntime'){
-    $runtimeFixed=[string]$ReleaseEntry.runtime.version
-    if($runtimeFixed -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release metadata runtime fixed version missing';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
+  if($scopes -contains 'DotNetRuntime'){$runtimeFixed=[string]$ReleaseEntry.runtime.version;if($runtimeFixed -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release metadata runtime fixed version missing';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}}
+  if($scopes -contains 'NuGetVerifier'){
+    if($SelectedNuGetVersion -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='exact NuGet.CommandLine.XPlat version is unavailable from deps manifest';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
+    $sdkInRelease=@($ReleaseEntry.sdks|Where-Object{[string]$_.version -ceq $SelectedSdkVersion})
+    if($sdkInRelease.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='NuGet Client fixed release is not bound to the selected SDK release entry';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
+    $nugetFixed=$SelectedNuGetVersion;$null=ConvertTo-ComparableVersion $nugetFixed
   }
-  return [pscustomobject]@{Result='PASS';cve_id=$CveId;source='Microsoft .NET release notes';source_sha256=$SourceSha256;source_url=$SourceUrl;line=$line;scopes=@($scopes.ToArray());sdk_fixed_version=$sdkFixed;runtime_fixed_version=$runtimeFixed;nuget_fixed_version=$null;release_version=[string]$ReleaseEntry.'release-version'}
+  return [pscustomobject]@{Result='PASS';cve_id=$CveId;source='Microsoft .NET release notes';source_sha256=$SourceSha256;source_url=$SourceUrl;line=$line;scopes=@($scopes.ToArray());sdk_fixed_version=$sdkFixed;runtime_fixed_version=$runtimeFixed;nuget_fixed_version=$nugetFixed;release_version=[string]$ReleaseEntry.'release-version'}
 }
