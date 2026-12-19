@@ -11,6 +11,7 @@ on:
           - all
           - linux
           - debian
+          - windows-verifier-preflight
         default: all
   push:
     branches: [main]
@@ -28,7 +29,7 @@ concurrency:
 
 jobs:
   trust-check:
-    if: github.event.inputs.workstream != 'debian'
+    if: github.event.inputs.workstream != 'debian' && github.event.inputs.workstream != 'windows-verifier-preflight'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -387,7 +388,7 @@ jobs:
           exit "$final_rc"
 
   debian-cosign-evidence:
-    if: github.event_name != 'push' && github.event.inputs.workstream != 'linux'
+    if: github.event_name != 'push' && github.event.inputs.workstream != 'linux' && github.event.inputs.workstream != 'windows-verifier-preflight'
     name: Debian Cosign package evidence only
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -624,3 +625,56 @@ jobs:
           echo 'BUILD_PROVENANCE=DEBIAN_ARCHIVE_AUTHENTICATED; SOURCE_TO_BINARY_ATTESTATION_NOT_ASSESSED'
           echo 'VERIFIER_ACCEPTANCE=BLOCKED_PENDING_SECURITY_REVIEW_TUF_ROOT_RECONCILIATION_AND_PRIMARY_EXECUTION_EVIDENCE'
           echo 'WORKFLOW_RESULT=EVIDENCE_COLLECTION_ONLY; NO_TRUST_ACCEPTANCE'
+  verifier-environment-preflight:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.workstream == 'windows-verifier-preflight'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: none
+      attestations: none
+    steps:
+      - name: Fail-closed verifier environment preflight only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $groups = @($identity.Groups | ForEach-Object { try { $_.Translate([Security.Principal.NTAccount]).Value } catch { $_.Value } })
+          $os = Get-CimInstance Win32_OperatingSystem
+          $firewall = @(Get-NetFirewallProfile | ForEach-Object { [ordered]@{ Name=$_.Name; Enabled=$_.Enabled; DefaultOutboundAction=[string]$_.DefaultOutboundAction } })
+          $secretNames = @(Get-ChildItem Env: | Where-Object { $_.Name -match '(?i)(TOKEN|SECRET|PASSWORD|CREDENTIAL|PRIVATE.?KEY|ACCESS.?KEY)' } | ForEach-Object Name | Sort-Object -Unique)
+          $evidence = [ordered]@{
+            schema = 'sa01-verifier-environment-preflight/v1'
+            repository = $env:GITHUB_REPOSITORY
+            workflow_ref = $env:GITHUB_WORKFLOW_REF
+            workflow_sha = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            runner_os = $env:RUNNER_OS
+            runner_arch = $env:RUNNER_ARCH
+            os_caption = $os.Caption
+            os_version = $os.Version
+            os_build = $os.BuildNumber
+            user_name = $identity.Name
+            user_sid = $identity.User.Value
+            administrator_effective = $isAdmin
+            group_names = $groups
+            firewall_profiles = $firewall
+            sensitive_environment_variable_names_only = $secretNames
+            verifier_downloaded = $false
+            verifier_started = $false
+            result = 'PREFLIGHT_ONLY_NO_VERIFIER_PATH'
+          }
+          $json = $evidence | ConvertTo-Json -Depth 8 -Compress
+          Write-Host "SA01_R1_EVIDENCE_JSON=$json"
+          $reasons = [System.Collections.Generic.List[string]]::new()
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $os.Caption -notmatch 'Windows Server 2022') { $reasons.Add('RUNNER_IDENTITY_MISMATCH') }
+          if ($isAdmin) { $reasons.Add('BASE_PROCESS_IS_ADMINISTRATOR') }
+          if (@($firewall | Where-Object { -not $_.Enabled -or $_.DefaultOutboundAction -ne 'Block' }).Count -gt 0) { $reasons.Add('EFFECTIVE_FIREWALL_DOES_NOT_PROVE_DEFAULT_EGRESS_BLOCK') }
+          if ($secretNames.Count -gt 0) { $reasons.Add('CREDENTIAL_OR_TOKEN_NAMED_ENVIRONMENT_VARIABLE_PRESENT') }
+          if ($reasons.Count -gt 0) {
+            Write-Host ('SA01_R1_PREFLIGHT_BLOCKERS=' + ($reasons -join ','))
+            throw 'Environment preflight failed closed; gh.exe was not downloaded or started.'
+          }
+          throw 'Base checks passed, but restricted-token, process-specific egress denial, and file-boundary proofs are absent; refusing verifier execution.'
