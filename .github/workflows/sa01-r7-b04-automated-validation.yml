@@ -1,6 +1,9 @@
 name: SA01 R7-B04 Automated Validation
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - sa01/r7-b04-v02
 permissions:
   actions: read
   contents: read
