@@ -204,7 +204,8 @@ jobs:
           $status=if($code -eq 0 -and $explicit -and $signer -and $chain -and $timestamp -and $revocationUrls -and $revocationOnline -and $ekuAndBindingEnforced -and -not $warnings){'PASS_WITH_LIMITATIONS'}else{'BLOCKED_PENDING_EVIDENCE'}
           $result=[ordered]@{command='dotnet nuget verify <NUPKG> --all --verbosity diagnostic --configfile <isolated config>';revocation_mode=$env:NUGET_CERT_REVOCATION_MODE;exit_code=$code;stdout_sha256=(Get-FileHash $outp -Algorithm SHA256).Hash.ToLowerInvariant();stderr_sha256=(Get-FileHash $errp -Algorithm SHA256).Hash.ToLowerInvariant();explicit_success=$explicit;signer_text=$signer;certificate_chain_details=$chain;eku_and_signature_binding_enforced=$ekuAndBindingEnforced;timestamp_and_tsa_details=$timestamp;revocation_urls_present=$revocationUrls;revocation_mode_online=$revocationOnline;warnings=$warnings;result=$status}
           $result|ConvertTo-Json -Depth 6|Set-Content (Join-Path $ev 'v03-result.json') -Encoding utf8
-          Add-Content $env:GITHUB_OUTPUT ('result='+$status)      - name: Consolidated summary and SHA256SUMS
+          Add-Content $env:GITHUB_OUTPUT ('result='+$status)
+      - name: Consolidated summary and SHA256SUMS
         if: always()
         shell: pwsh
         env:
