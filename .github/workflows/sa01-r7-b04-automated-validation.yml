@@ -1,0 +1,124 @@
+name: SA01 R7-B04 Automated Validation
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+    steps:
+      - name: V-02 preflight and conditional V-03
+        id: v02
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $base=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04'; $ev=Join-Path $base 'evidence'; $inp=Join-Path $base 'inputs'
+          New-Item -ItemType Directory -Force -Path $ev,$inp | Out-Null
+          $script:blockers=[System.Collections.Generic.List[string]]::new()
+          function Block([string]$m){$script:blockers.Add($m)|Out-Null;Write-Host ('BLOCKER: '+$m)}
+          function Save([string]$p,[string]$s){[IO.File]::WriteAllText($p,$s,[Text.UTF8Encoding]::new($false))}
+          $headers=@{Authorization=('Bearer '+$env:GH_TOKEN);Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28';'User-Agent'='sa01-r7-b04-validation'}
+          $r=[ordered]@{task='SA01-R7-B04';stage='V-02';policy_sha256='4508B9970FDFF8BCF7981A481200084F5574D337AC675C8C460FCF1B2DE379CD';run_id=$env:GITHUB_RUN_ID;commit=$env:GITHUB_SHA;started_utc=[DateTime]::UtcNow.ToString('o');artifacts=@();os=@{};dotnet=@{};advisory=@{};package=@{};v03='NOT_RUN';blockers=@()}
+          function Fetch([long]$id,[long]$run,[string]$name,[string]$digest,[string]$folder){
+            $api='https://api.github.com/repos/vitjons-ux/sa01-public-trust-verification/actions/artifacts/'+$id
+            $m=Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 45
+            if($m.id -ne $id -or $m.name -ne $name -or $m.workflow_run.id -ne $run -or $m.expired -or $m.digest -ne ('sha256:'+$digest)){throw ('artifact metadata mismatch '+$id)}
+            if($m.size_in_bytes -lt 1 -or $m.size_in_bytes -gt 100000000){throw ('artifact size outside limit '+$id)}
+            $zpath=Join-Path $inp ($id.ToString()+'.zip')
+            $red=Invoke-WebRequest -Uri ($api+'/zip') -Headers $headers -MaximumRedirection 0 -SkipHttpErrorCheck -TimeoutSec 60
+            if($red.StatusCode -ne 302 -or -not $red.Headers.Location){throw ('artifact signed redirect unavailable '+$id)}
+            $url=[string]$red.Headers.Location; if(-not $url.StartsWith('https://')){throw ('artifact redirect is not HTTPS '+$id)}
+            $dl=Invoke-WebRequest -Uri $url -OutFile $zpath -MaximumRedirection 0 -SkipHttpErrorCheck -TimeoutSec 240
+            if($dl.StatusCode -ne 200){throw ('artifact HTTP '+$dl.StatusCode+' '+$id)}
+            $actual=(Get-FileHash -LiteralPath $zpath -Algorithm SHA256).Hash.ToLowerInvariant(); if($actual -ne $digest){throw ('artifact ZIP hash mismatch '+$id)}
+            Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip=[IO.Compression.ZipFile]::OpenRead($zpath)
+            try{if($zip.Entries.Count -gt 2000){throw 'ZIP entry limit'};$total=[long]0;foreach($e in $zip.Entries){$n=$e.FullName.Replace('\','/');if($n.StartsWith('/') -or $n.Contains(':') -or $n -match '(^|/)\.\.(/|$)'){throw 'unsafe ZIP path'};if((($e.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000){throw 'ZIP symlink rejected'};$total+=$e.Length;if($e.Length -gt 50000000 -or $total -gt 100000000){throw 'ZIP expanded-size limit'}}}finally{$zip.Dispose()}
+            $out=Join-Path $inp $folder;New-Item -ItemType Directory -Force -Path $out|Out-Null;[IO.Compression.ZipFile]::ExtractToDirectory($zpath,$out)
+            return [ordered]@{id=$id;run_id=$run;name=$name;size_in_bytes=$m.size_in_bytes;api_digest=$m.digest;downloaded_zip_sha256=$actual;expired=$m.expired;result='PASS'}
+          }
+          $targets=@(@{id=17241777884;run=50332390499;name='sa01-windows-verifier-evidence-50332390499';digest='220618d0d725ef44ec00f863b36d7f8e0ffeb99fa04901474df949b9484cdd82';folder='run5'},@{id=17246242048;run=50340829155;name='sa01-r7-b03-sdk-package-50340829155';digest='0092a79f3887c06fea6bad365a9ab04827ef95ae83abae9d90fbf3c81d35ccb7';folder='r7b03'})
+          foreach($t in $targets){try{$r.artifacts+= (Fetch $t.id $t.run $t.name $t.digest $t.folder)}catch{Block ('ARTIFACT_'+$t.run+': '+$_.Exception.Message)}}
+          try{$os=Get-CimInstance Win32_OperatingSystem;$cv=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion';$b=[int]$cv.CurrentBuild;$u=[int]$cv.UBR;$full=('{0}.{1}' -f $b,$u);$pass=(($b -gt 20348)-or($b -eq 20348 -and $u -ge 6019));$r.os=[ordered]@{caption=$os.Caption;version=$os.Version;build=$full;image_os=$env:ImageOS;image_version=$env:ImageVersion;kb5143584_present=[bool](Get-HotFix -Id KB5143584 -ErrorAction SilentlyContinue);required_build='20348.6019';gate=if($pass){'PASS'}else{'FAIL'}};if(-not $pass){Block ('WINDOWS_BUILD_BELOW_GATE '+$full)}}catch{Block ('WINDOWS_INVENTORY '+$_.Exception.Message)}
+          try{$pd=Join-Path $inp 'r7b03';$pkgs=@(Get-ChildItem -LiteralPath $pd -Filter '*.nupkg' -File -Recurse);if($pkgs.Count -ne 1){throw ('expected one NUPKG, found '+$pkgs.Count)};$p=$pkgs[0];$h=(Get-FileHash -LiteralPath $p.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$r.package=[ordered]@{id='Microsoft.Windows.SDK.BuildTools';version='10.0.26100.9457';bytes=$p.Length;sha256=$h;expected_bytes=22749607;expected_sha256='4c2e0d85f3490e7f7c065c35b4c47fe913b1bc9627e9711ae349b2cdc7edc791';signature_verification='NOT_RUN'};if($p.Length -ne 22749607 -or $h -ne '4c2e0d85f3490e7f7c065c35b4c47fe913b1bc9627e9711ae349b2cdc7edc791'){Block 'NUPKG_SIZE_OR_SHA256_MISMATCH'}else{$r.package.hash_gate='PASS'};foreach($s in @(@{d=(Join-Path $inp 'run5');h='44d115c1cd0f7cdf580884ceca04b6346247f6b89076dc4d15f23840a42df465';n='Run5'},@{d=$pd;h='4634c2054d08681b43a58aebf7de51daeb35e49326ece4c55e8da3ea0ca0efbd';n='Run50340829155'})){$sum=@(Get-ChildItem -LiteralPath $s.d -Filter 'SHA256SUMS' -File -Recurse -ErrorAction SilentlyContinue);if($sum.Count -ne 1 -or (Get-FileHash -LiteralPath $sum[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $s.h){Block ($s.n+'_SHA256SUMS_MISMATCH')}}}catch{Block ('PACKAGE_REUSE '+$_.Exception.Message)}
+          try{$dot=(Get-Command dotnet.exe -ErrorAction Stop).Source;$dh=(Get-FileHash -LiteralPath $dot -Algorithm SHA256).Hash.ToLowerInvariant();$sig=Get-AuthenticodeSignature -LiteralPath $dot;$sdks=@(& $dot --list-sdks 2>&1);$se=$LASTEXITCODE;$rts=@(& $dot --list-runtimes 2>&1);$re=$LASTEXITCODE;$info=@(& $dot --info 2>&1);$ie=$LASTEXITCODE;Save (Join-Path $ev 'dotnet-info.txt') (($info -join [Environment]::NewLine)+[Environment]::NewLine);Save (Join-Path $ev 'dotnet-sdks.txt') (($sdks -join [Environment]::NewLine)+[Environment]::NewLine);Save (Join-Path $ev 'dotnet-runtimes.txt') (($rts -join [Environment]::NewLine)+[Environment]::NewLine);$rows=@();foreach($x in $sdks){if($x -match '^(?<v>\d+\.\d+\.\d+) \[(?<p>.+)\]$'){$rows+=[pscustomobject]@{version=$Matches.v;root=$Matches.p}}};$ok=@($rows|Where-Object{$_.version -in @('10.0.405','10.0.116')});$sel=$ok|Sort-Object{[version]$_.version}-Descending|Select-Object -First 1;$r.dotnet=[ordered]@{executable=$dot;sha256=$dh;authenticode_status=[string]$sig.Status;signer=if($sig.SignerCertificate){$sig.SignerCertificate.Subject}else{$null};sdk_exit=$se;runtime_exit=$re;info_exit=$ie;sdks=$rows;runtimes=$rts;selected_sdk=if($sel){$sel.version}else{$null};runtime_inventory='RECORDED'};if(-not $sel -or $se -ne 0 -or $re -ne 0 -or $ie -ne 0){Block 'DOTNET_SDK_OR_RUNTIME_NOT_ACCEPTED'};if($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate.Subject.Contains('Microsoft Corporation')){Block 'DOTNET_HOST_AUTHENTICODE_NOT_VALID_MICROSOFT'};if($sel){$dirs=[System.Collections.Generic.List[string]]::new();$dirs.Add((Join-Path $sel.root $sel.version))|Out-Null;$runtimeRows=@();foreach($line in $rts){if($line -match '^Microsoft\.NETCore\.App (?<v>\S+) \[(?<p>.+)\]$'){$runtimeRows+=[pscustomobject]@{version=$Matches.v;root=$Matches.p}}};$rt10=@($runtimeRows|Where-Object{$_.version -like '10.0.*'});if($rt10.Count -eq 0){Block 'DOTNET_10_RUNTIME_NOT_FOUND'};foreach($rt in $rt10){$dirs.Add((Join-Path $rt.root $rt.version))|Out-Null};$dotroot=Split-Path $sel.root -Parent;$fxrroot=Join-Path $dotroot 'host\fxr';if(Test-Path -LiteralPath $fxrroot){foreach($fdir in Get-ChildItem -LiteralPath $fxrroot -Directory){$dirs.Add($fdir.FullName)|Out-Null}};$inv=@();foreach($d in ($dirs|Select-Object -Unique)){if(-not(Test-Path -LiteralPath $d)){Block ('RUNTIME_PATH_MISSING '+$d);continue};foreach($f in Get-ChildItem -LiteralPath $d -File -Recurse){$inv+=[pscustomobject]@{path=$f.FullName;bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}};$inv+=[pscustomobject]@{path=$dot;bytes=(Get-Item -LiteralPath $dot).Length;sha256=$dh};$inv|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $ev 'runtime-file-hashes.json') -Encoding utf8;$r.dotnet.runtime_inventory=[ordered]@{directories=@($dirs|Select-Object -Unique);files=$inv.Count;manifest='runtime-file-hashes.json';result=if($inv.Count -gt 0){'RECORDED'}else{'FAIL'}};if($inv.Count -eq 0){Block 'RUNTIME_CLOSURE_EMPTY'}}catch{Block ('DOTNET_RUNTIME '+$_.Exception.Message)}
+          try{$cp=Join-Path $ev 'CVE-2026-136567.json';$cr=Invoke-WebRequest -Uri 'https://cveawg.mitre.org/api/cve/CVE-2026-136567' -OutFile $cp -TimeoutSec 60;if($cr.StatusCode -ne 200){throw ('CVE API HTTP '+$cr.StatusCode)};$c=Get-Content -LiteralPath $cp -Raw|ConvertFrom-Json;$aff=@($c.containers.cna.affected|Where-Object{$_.product -eq '.NET 10.0 installed on Windows'});$r.advisory=[ordered]@{source='MITRE CVE API; Microsoft CNA';id=$c.cveMetadata.cveId;state=$c.cveMetadata.state;updated=$c.cveMetadata.dateUpdated;windows_affected=$aff;sha256=(Get-FileHash -LiteralPath $cp -Algorithm SHA256).Hash.ToLowerInvariant()};if($c.cveMetadata.state -ne 'PUBLISHED' -or $aff.Count -eq 0){Block 'CVE_2026_136567_RECORD_UNAVAILABLE_OR_SCHEMA_CHANGED'}}catch{Block ('ADVISORY_SOURCE '+$_.Exception.Message)}
+          Block 'ADVISORY_CLEARANCE_INCOMPLETE: no current complete advisory evaluation for the selected SDK, NuGet client, Windows runtime and package dependency closure; V-03 must remain blocked'
+          try{$api='https://api.github.com/repos/vitjons-ux/sa01-public-trust-verification/contents/.github/workflows/sa01-r7-b04-automated-validation.yml?ref='+$env:GITHUB_SHA;$wf=Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 45;$wb=[Convert]::FromBase64String(($wf.content -replace '\s',''));$wp=Join-Path $ev 'workflow-source.yml';[IO.File]::WriteAllBytes($wp,$wb);$r.workflow=[ordered]@{git_blob_sha=$wf.sha;sha256=(Get-FileHash -LiteralPath $wp -Algorithm SHA256).Hash.ToLowerInvariant()}}catch{Block ('WORKFLOW_HASH '+$_.Exception.Message)}
+          $r.blockers=@($script:blockers.ToArray());$ready=($script:blockers.Count -eq 0);$r.v03=if($ready){'CONDITIONALLY_READY'}else{'NOT_RUN_FAIL_CLOSED'};$r.completed_utc=[DateTime]::UtcNow.ToString('o');Save (Join-Path $ev 'v02-result.json') ($r|ConvertTo-Json -Depth 14);Add-Content $env:GITHUB_OUTPUT ('ready='+$ready.ToString().ToLowerInvariant());Add-Content $env:GITHUB_OUTPUT ('blocker_count='+$script:blockers.Count)
+      - name: V-03 NuGet signature verification
+        id: v03
+        if: steps.v02.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop';$base=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$ev=Join-Path $base 'evidence';$pkg=Get-ChildItem -LiteralPath (Join-Path $base 'inputs\r7b03') -Filter '*.nupkg' -File -Recurse|Select-Object -First 1;$dot=(Get-Command dotnet.exe -ErrorAction Stop).Source;$cfg=Join-Path $base 'nuget.config';[IO.File]::WriteAllText($cfg,'<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear /></packageSources><config><add key="signatureValidationMode" value="require" /></config></configuration>',[Text.UTF8Encoding]::new($false));$outp=Join-Path $ev 'v03-stdout.txt';$errp=Join-Path $ev 'v03-stderr.txt';& $dot nuget verify $pkg.FullName --all --verbosity diagnostic --configfile $cfg 1> $outp 2> $errp;$code=$LASTEXITCODE;$all=(Get-Content $outp -Raw -ErrorAction SilentlyContinue)+[Environment]::NewLine+(Get-Content $errp -Raw -ErrorAction SilentlyContinue);$explicit=($all -match '(?i)(signature verification succeeded|signature is valid|verified signature|signature verified)');$signer=($all -match '(?i)Microsoft Corporation');$timestamp=($all -match '(?i)Timestamp Certificate');$chain=($all -match '(?i)Certificate chain Information');$rev=($all -match '(?i)Certificate revocation URLs') -and ($all -notmatch '(?i)(revocation.{0,40}(unknown|offline|unavailable|failed)|unable to.{0,30}revocation|could not.{0,30}revocation)');$warning=($all -match '(?im)^.*\bwarning\b.*$|\bNU30\d\d\b');$status=if($code -eq 0 -and $explicit -and $signer -and $timestamp -and $chain -and $rev -and -not $warning){'PASS_WITH_LIMITATIONS'}else{'BLOCKED_PENDING_EVIDENCE'};[ordered]@{command='dotnet nuget verify <NUPKG> --all --verbosity diagnostic --configfile <isolated config>';exit_code=$code;stdout_sha256=(Get-FileHash $outp -Algorithm SHA256).Hash.ToLowerInvariant();stderr_sha256=(Get-FileHash $errp -Algorithm SHA256).Hash.ToLowerInvariant();explicit_success=$explicit;signer_text=$signer;timestamp_details=$timestamp;chain_details=$chain;revocation_details=$rev;warnings=$warning;result=$status}|ConvertTo-Json -Depth 6|Set-Content (Join-Path $ev 'v03-result.json') -Encoding utf8;Add-Content $env:GITHUB_OUTPUT ('result='+$status)
+      - name: Consolidated summary and SHA256SUMS
+        if: always()
+        shell: pwsh
+        env:
+          V02_READY: ${{ steps.v02.outputs.ready }}
+          V02_BLOCKERS: ${{ steps.v02.outputs.blocker_count }}
+          V03_RESULT: ${{ steps.v03.outputs.result }}
+          V03_OUTCOME: ${{ steps.v03.outcome }}
+        run: |
+          $b=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$e=Join-Path $b 'evidence';New-Item -ItemType Directory -Force -Path $e|Out-Null;$s=if($env:V03_RESULT){$env:V03_RESULT}else{'NOT_RUN_FAIL_CLOSED'};$lines=@('# SA01 R7-B04 V-02/V-03 result','',('Run ID: '+$env:GITHUB_RUN_ID),('Commit: '+$env:GITHUB_SHA),('V-02 ready: '+$env:V02_READY),('V-02 blockers: '+$env:V02_BLOCKERS),('V-03 step: '+$env:V03_OUTCOME),('V-03 result: '+$s),'','A skipped V-03 is not a signature verification result. See v02-result.json and captured evidence.');[IO.File]::WriteAllLines((Join-Path $e 'SUMMARY.md'),$lines,[Text.UTF8Encoding]::new($false));$sum=Join-Path $e 'SHA256SUMS';$fs=Get-ChildItem -LiteralPath $b -File -Recurse|Where-Object{$_.FullName -ne $sum}|Sort-Object FullName;$rows=foreach($f in $fs){$h=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$rel=$f.FullName.Substring($b.Length).TrimStart('\','/').Replace('\','/');$h+'  '+$rel};[IO.File]::WriteAllLines($sum,$rows,[Text.UTF8Encoding]::new($false))
+      - name: Upload consolidated evidence artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: sa01-r7-b04-v02-v03-${{ github.run_id }}
+          path: ${{ runner.temp }}/sa01-r7-b04
+          if-no-files-found: error
+          retention-days: 90
+      - name: Fail closed if acceptance is incomplete
+        if: always()
+        shell: pwsh
+        env:
+          V02_READY: ${{ steps.v02.outputs.ready }}
+          V03_RESULT: ${{ steps.v03.outputs.result }}
+        run: |
+          if ($env:V02_READY -ne 'true' -or $env:V03_RESULT -ne 'PASS_WITH_LIMITATIONS') { Write-Error 'SA-01 R7-B.04 remains blocked; inspect the uploaded evidence artifact.' }
+){$runtimeRows+=[pscustomobject]@{version=$Matches.v;root=$Matches.p}}};$rt10=@($runtimeRows|Where-Object{$_.version -like '10.0.*'});if($rt10.Count -eq 0){Block 'DOTNET_10_RUNTIME_NOT_FOUND'};foreach($rt in $rt10){$dirs.Add((Join-Path $rt.root $rt.version))|Out-Null};$dotroot=Split-Path $sel.root -Parent;$fxrroot=Join-Path $dotroot 'host\fxr';if(Test-Path -LiteralPath $fxrroot){foreach($fdir in Get-ChildItem -LiteralPath $fxrroot -Directory){$dirs.Add($fdir.FullName)|Out-Null}};$inv=@();foreach($d in ($dirs|Select-Object -Unique)){if(-not(Test-Path -LiteralPath $d)){Block ('RUNTIME_PATH_MISSING '+$d);continue};foreach($f in Get-ChildItem -LiteralPath $d -File -Recurse){$inv+=[pscustomobject]@{path=$f.FullName;bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}};$inv+=[pscustomobject]@{path=$dot;bytes=(Get-Item -LiteralPath $dot).Length;sha256=$dh};$inv|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $ev 'runtime-file-hashes.json') -Encoding utf8;$r.dotnet.runtime_inventory=[ordered]@{directories=@($dirs|Select-Object -Unique);files=$inv.Count;manifest='runtime-file-hashes.json';result=if($inv.Count -gt 0){'RECORDED'}else{'FAIL'}};if($inv.Count -eq 0){Block 'RUNTIME_CLOSURE_EMPTY'}}catch{Block ('DOTNET_RUNTIME '+$_.Exception.Message)}
+          try{$cp=Join-Path $ev 'CVE-2026-136567.json';$cr=Invoke-WebRequest -Uri 'https://cveawg.mitre.org/api/cve/CVE-2026-136567' -OutFile $cp -TimeoutSec 60;if($cr.StatusCode -ne 200){throw ('CVE API HTTP '+$cr.StatusCode)};$c=Get-Content -LiteralPath $cp -Raw|ConvertFrom-Json;$aff=@($c.containers.cna.affected|Where-Object{$_.product -eq '.NET 10.0 installed on Windows'});$r.advisory=[ordered]@{source='MITRE CVE API; Microsoft CNA';id=$c.cveMetadata.cveId;state=$c.cveMetadata.state;updated=$c.cveMetadata.dateUpdated;windows_affected=$aff;sha256=(Get-FileHash -LiteralPath $cp -Algorithm SHA256).Hash.ToLowerInvariant()};if($c.cveMetadata.state -ne 'PUBLISHED' -or $aff.Count -eq 0){Block 'CVE_2026_136567_RECORD_UNAVAILABLE_OR_SCHEMA_CHANGED'}}catch{Block ('ADVISORY_SOURCE '+$_.Exception.Message)}
+          Block 'ADVISORY_CLEARANCE_INCOMPLETE: no current complete advisory evaluation for the selected SDK, NuGet client, Windows runtime and package dependency closure; V-03 must remain blocked'
+          try{$api='https://api.github.com/repos/vitjons-ux/sa01-public-trust-verification/contents/.github/workflows/sa01-r7-b04-automated-validation.yml?ref='+$env:GITHUB_SHA;$wf=Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 45;$wb=[Convert]::FromBase64String(($wf.content -replace '\s',''));$wp=Join-Path $ev 'workflow-source.yml';[IO.File]::WriteAllBytes($wp,$wb);$r.workflow=[ordered]@{git_blob_sha=$wf.sha;sha256=(Get-FileHash -LiteralPath $wp -Algorithm SHA256).Hash.ToLowerInvariant()}}catch{Block ('WORKFLOW_HASH '+$_.Exception.Message)}
+          $r.blockers=@($script:blockers.ToArray());$ready=($script:blockers.Count -eq 0);$r.v03=if($ready){'CONDITIONALLY_READY'}else{'NOT_RUN_FAIL_CLOSED'};$r.completed_utc=[DateTime]::UtcNow.ToString('o');Save (Join-Path $ev 'v02-result.json') ($r|ConvertTo-Json -Depth 14);Add-Content $env:GITHUB_OUTPUT ('ready='+$ready.ToString().ToLowerInvariant());Add-Content $env:GITHUB_OUTPUT ('blocker_count='+$script:blockers.Count)
+      - name: V-03 NuGet signature verification
+        id: v03
+        if: steps.v02.outputs.ready == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop';$base=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$ev=Join-Path $base 'evidence';$pkg=Get-ChildItem -LiteralPath (Join-Path $base 'inputs\r7b03') -Filter '*.nupkg' -File -Recurse|Select-Object -First 1;$dot=(Get-Command dotnet.exe -ErrorAction Stop).Source;$cfg=Join-Path $base 'nuget.config';[IO.File]::WriteAllText($cfg,'<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear /></packageSources><config><add key="signatureValidationMode" value="require" /></config></configuration>',[Text.UTF8Encoding]::new($false));$outp=Join-Path $ev 'v03-stdout.txt';$errp=Join-Path $ev 'v03-stderr.txt';& $dot nuget verify $pkg.FullName --all --verbosity diagnostic --configfile $cfg 1> $outp 2> $errp;$code=$LASTEXITCODE;$all=(Get-Content $outp -Raw -ErrorAction SilentlyContinue)+[Environment]::NewLine+(Get-Content $errp -Raw -ErrorAction SilentlyContinue);$explicit=($all -match '(?i)(signature verification succeeded|signature is valid|verified signature|signature verified)');$signer=($all -match '(?i)Microsoft Corporation');$timestamp=($all -match '(?i)Timestamp Certificate');$chain=($all -match '(?i)Certificate chain Information');$rev=($all -match '(?i)Certificate revocation URLs') -and ($all -notmatch '(?i)(revocation.{0,40}(unknown|offline|unavailable|failed)|unable to.{0,30}revocation|could not.{0,30}revocation)');$warning=($all -match '(?im)^.*\bwarning\b.*$|\bNU30\d\d\b');$status=if($code -eq 0 -and $explicit -and $signer -and $timestamp -and $chain -and $rev -and -not $warning){'PASS_WITH_LIMITATIONS'}else{'BLOCKED_PENDING_EVIDENCE'};[ordered]@{command='dotnet nuget verify <NUPKG> --all --verbosity diagnostic --configfile <isolated config>';exit_code=$code;stdout_sha256=(Get-FileHash $outp -Algorithm SHA256).Hash.ToLowerInvariant();stderr_sha256=(Get-FileHash $errp -Algorithm SHA256).Hash.ToLowerInvariant();explicit_success=$explicit;signer_text=$signer;timestamp_details=$timestamp;chain_details=$chain;revocation_details=$rev;warnings=$warning;result=$status}|ConvertTo-Json -Depth 6|Set-Content (Join-Path $ev 'v03-result.json') -Encoding utf8;Add-Content $env:GITHUB_OUTPUT ('result='+$status)
+      - name: Consolidated summary and SHA256SUMS
+        if: always()
+        shell: pwsh
+        env:
+          V02_READY: ${{ steps.v02.outputs.ready }}
+          V02_BLOCKERS: ${{ steps.v02.outputs.blocker_count }}
+          V03_RESULT: ${{ steps.v03.outputs.result }}
+          V03_OUTCOME: ${{ steps.v03.outcome }}
+        run: |
+          $b=Join-Path $env:RUNNER_TEMP 'sa01-r7-b04';$e=Join-Path $b 'evidence';New-Item -ItemType Directory -Force -Path $e|Out-Null;$s=if($env:V03_RESULT){$env:V03_RESULT}else{'NOT_RUN_FAIL_CLOSED'};$lines=@('# SA01 R7-B04 V-02/V-03 result','',('Run ID: '+$env:GITHUB_RUN_ID),('Commit: '+$env:GITHUB_SHA),('V-02 ready: '+$env:V02_READY),('V-02 blockers: '+$env:V02_BLOCKERS),('V-03 step: '+$env:V03_OUTCOME),('V-03 result: '+$s),'','A skipped V-03 is not a signature verification result. See v02-result.json and captured evidence.');[IO.File]::WriteAllLines((Join-Path $e 'SUMMARY.md'),$lines,[Text.UTF8Encoding]::new($false));$sum=Join-Path $e 'SHA256SUMS';$fs=Get-ChildItem -LiteralPath $b -File -Recurse|Where-Object{$_.FullName -ne $sum}|Sort-Object FullName;$rows=foreach($f in $fs){$h=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant();$rel=$f.FullName.Substring($b.Length).TrimStart('\','/').Replace('\','/');$h+'  '+$rel};[IO.File]::WriteAllLines($sum,$rows,[Text.UTF8Encoding]::new($false))
+      - name: Upload consolidated evidence artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: sa01-r7-b04-v02-v03-${{ github.run_id }}
+          path: ${{ runner.temp }}/sa01-r7-b04
+          if-no-files-found: error
+          retention-days: 90
+      - name: Fail closed if acceptance is incomplete
+        if: always()
+        shell: pwsh
+        env:
+          V02_READY: ${{ steps.v02.outputs.ready }}
+          V03_RESULT: ${{ steps.v03.outputs.result }}
+        run: |
+          if ($env:V02_READY -ne 'true' -or $env:V03_RESULT -ne 'PASS_WITH_LIMITATIONS') { Write-Error 'SA-01 R7-B.04 remains blocked; inspect the uploaded evidence artifact.' }
