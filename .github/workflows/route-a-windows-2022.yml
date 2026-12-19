@@ -1,4 +1,4 @@
-name: SA01 Route A Windows Server 2022 inventory
+name: SA-01 Route A Windows Server 2022 static inventory
 
 on:
   workflow_dispatch:
@@ -6,472 +6,318 @@ on:
 permissions: {}
 
 jobs:
-  environment-gate-2022:
+  inventory:
+    if: >-
+      github.repository == 'vitjons-ux/sa01-public-trust-verification' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.workflow_ref == 'vitjons-ux/sa01-public-trust-verification/.github/workflows/route-a-windows-2022.yml@refs/heads/main'
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions: {}
     steps:
-      - name: Inspect Windows Server 2022 and installed SDK signing tools
-        shell: pwsh
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_REPOSITORY -cne 'vitjons-ux/sa01-public-trust-verification' -or
-              $env:GITHUB_REF -cne 'refs/heads/main' -or
-              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
-            throw 'UNEXPECTED_WORKFLOW_CONTEXT'
-          }
-          Write-Host "UTC=$([DateTime]::UtcNow.ToString('o'))"
-          Write-Host "RUN_ID=$env:GITHUB_RUN_ID"
-          Write-Host "RUN_ATTEMPT=$env:GITHUB_RUN_ATTEMPT"
-          Write-Host "COMMIT_SHA=$env:GITHUB_SHA"
-          Write-Host "WORKFLOW_SHA=$env:GITHUB_WORKFLOW_SHA"
-          Write-Host "RUNNER_OS=$env:RUNNER_OS"
-          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH"
-          Write-Host "IMAGE_OS=$env:ImageOS"
-          Write-Host "IMAGE_VERSION=$env:ImageVersion"
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-          Write-Host "RUNNER_IDENTITY=$($identity.Name)"
-          Write-Host "RUNNER_ADMINISTRATOR_ROLE=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
-          Write-Host 'SIGNTOOL_EXECUTION=NOT_RUN'
-          Write-Host 'CANDIDATE_EXECUTION=NOT_RUN'
-          whoami /groups
-          Write-Host 'GO_MSI_DOWNLOAD=NOT_RUN'
-          Write-Host 'GO_MSI_VERIFICATION=NOT_RUN'
-          Write-Host 'VERIFIER_ACCEPTANCE=PENDING_REVIEW'
-          Write-Host 'PRODUCTION_AUTHORIZATION=NOT_GRANTED'
-
-          $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-          Write-Host "WINDOWS_BUILD=$($os.CurrentBuildNumber).$($os.UBR)"
-          Write-Host "WINDOWS_PRODUCT=$($os.ProductName)"
-          # KB5143584 is the current 2026-12 OOB baseline; KB5133464 is superseded.
-          Write-Host 'REQUIRED_WINDOWS_BUILD=20348.6019'
-          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
-              [string]::IsNullOrWhiteSpace($env:ImageVersion) -or
-              $os.ProductName -notmatch '^Windows Server 2022\b' -or
-              $os.CurrentBuildNumber -cne '20348' -or
-              $os.UBR -isnot [int] -or $os.UBR -lt 6019) {
-            throw 'WINDOWS_BUILD_GATE_REJECTED'
-          }
-          Write-Host 'REQUIRED_BUILD_GATE=PASS'
-
-          $tagVersion = $env:ImageVersion -replace '\.1$',''
-          $imageTag = "win22/$tagVersion"
-          $readmePath = Join-Path $env:RUNNER_TEMP 'Windows2022-Readme.md'
-          $readmeUri = "https://raw.githubusercontent.com/actions/runner-images/$imageTag/images/windows/Windows2022-Readme.md"
-          Invoke-WebRequest -Uri $readmeUri -OutFile $readmePath -UseBasicParsing
-          $readme = Get-Content -LiteralPath $readmePath -Raw
-          if ($readme -notmatch [regex]::Escape("Image Version: $env:ImageVersion")) {
-            throw 'OFFICIAL_RUNNER_IMAGE_README_MISMATCH'
-          }
-          Write-Host "OFFICIAL_RUNNER_IMAGE_TAG=$imageTag"
-          Write-Host "OFFICIAL_RUNNER_IMAGE_README_SHA256=$((Get-FileHash -LiteralPath $readmePath -Algorithm SHA256).Hash.ToLowerInvariant())"
-          Write-Host 'WINDOWS_ADVISORY_BASELINE=2026-12-10 OOB KB5143584; BUILD_GATE_ONLY'
-
-          # Inspect only the preinstalled GitHub CLI. Never invoke it.
-          Write-Host 'GH_EXECUTION=NOT_RUN'
-          try {
-            $ghRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
-            $ghDir = Join-Path $ghRoot 'GitHub CLI'
-            $ghExe = Join-Path $ghDir 'gh.exe'
-            foreach ($p in @($ghRoot, $ghDir, $ghExe)) {
-              if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw 'GH_REPARSE_POINT_REJECTED'
-              }
-            }
-            $ghFile = Get-Item -LiteralPath $ghExe
-            $ghHash = (Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash.ToLowerInvariant()
-
-            $ghVersion = $ghFile.VersionInfo
-            if ((Get-FileHash -LiteralPath $ghExe -Algorithm SHA256).Hash -ine $ghHash) {
-              throw 'GH_CHANGED_DURING_INVENTORY'
-            }
-            Write-Host "GH_PATH=$ghExe"
-            Write-Host "GH_SHA256=$ghHash"
-            Write-Host "GH_FILE_VERSION=$($ghVersion.FileVersion)"
-            Write-Host "GH_PRODUCT_VERSION=$($ghVersion.ProductVersion)"
-
-            $installed = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -Name DisplayName,DisplayVersion -ErrorAction SilentlyContinue
-            foreach ($entry in $installed) {
-              if ($entry.PSObject.Properties['DisplayName'] -and $entry.DisplayName -eq 'GitHub CLI' -and
-                  $entry.PSObject.Properties['DisplayVersion'] -and $entry.DisplayVersion -match '^\d+(\.\d+){1,3}$') {
-                Write-Host "GH_REGISTERED_VERSION=$($entry.DisplayVersion)"
-              }
-            }
-          } catch {
-            Write-Host "GH_METADATA_INCOMPLETE=$($_.Exception.GetType().Name)"
-          }
-          Write-Host 'GH_TRUST=NOT_ESTABLISHED'
-
-          $root = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-          if ([string]::IsNullOrWhiteSpace($root)) { throw 'SDK_ROOT_UNAVAILABLE' }
-          $bin = Join-Path $root 'Windows Kits\10\bin'
-          $expected = '10.0.26100.0'
-          $expectedFound = $false
-          foreach ($sdk in @($expected, '10.0.22621.0', '10.0.19041.0', '10.0.17763.0')) {
-            $dir = $root
-            $found = $true
-            foreach ($part in @('Windows Kits','10','bin',$sdk,'x64','signtool.exe')) {
-              $dir = Join-Path $dir $part
-              if (-not (Test-Path -LiteralPath $dir -ErrorAction Stop)) {
-                $found = $false
-                break
-              }
-              $item = Get-Item -LiteralPath $dir -Force
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw 'SDK_REPARSE_POINT_REJECTED'
-              }
-            }
-            if (-not $found) {
-              Write-Host "SDK_SIGNTOOL_NOT_FOUND=$sdk"
-              continue
-            }
-            if ($item.PSIsContainer) { throw 'EXPECTED_FILE_REQUIRED' }
-            $candidate = $item.FullName
-            if ($candidate -ine (Join-Path $bin "$sdk\x64\signtool.exe")) {
-              throw 'UNEXPECTED_SIGNTOOL_PATH'
-            }
-            $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
-
-            $version = $item.VersionInfo.FileVersion
-            if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ine $hash) {
-              throw 'SIGNTOOL_CHANGED_DURING_INVENTORY'
-            }
-            Write-Host "SDK_VERSION=$sdk"
-            Write-Host "SIGNTOOL_PATH=$candidate"
-            Write-Host "SIGNTOOL_VERSION=$version"
-            Write-Host "SIGNTOOL_PRODUCT_VERSION=$($item.VersionInfo.ProductVersion)"
-            Write-Host "SIGNTOOL_SHA256=$hash"
-            if ([string]::IsNullOrWhiteSpace($version)) {
-              throw 'SIGNTOOL_VERSION_UNAVAILABLE'
-            }
-            if ($sdk -ceq $expected) {
-              $expectedFound = $true
-              Write-Host 'SIGNTOOL_INVENTORY=COMPLETED'
-              break
-            }
-            Write-Host 'ALTERNATE_SDK=INVENTORY_ONLY'
-          }
-          if (-not $expectedFound) {
-            throw 'EXPECTED_SIGNTOOL_NOT_FOUND'
-          }
-      - name: Capture static Windows trust and runtime inventory
+      - name: Collect static inventory and public source evidence
         id: inventory
+        continue-on-error: true
         shell: pwsh
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
-          Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_REPOSITORY -cne 'vitjons-ux/sa01-public-trust-verification' -or
-              $env:GITHUB_REF -cne 'refs/heads/main' -or
-              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
-            throw 'UNEXPECTED_WORKFLOW_CONTEXT'
-          }
-          $evidenceRoot = Join-Path $env:RUNNER_TEMP 'sa01-windows-verifier-evidence'
-          $sourcesRoot = Join-Path $evidenceRoot 'public-sources'
-          New-Item -ItemType Directory -Path $sourcesRoot -Force | Out-Null
+          $evidenceRoot = Join-Path $env:RUNNER_TEMP 'sa01-evidence'
+          $sourceRoot = Join-Path $evidenceRoot 'public-sources'
+          $evidencePath = Join-Path $evidenceRoot 'evidence.json'
+          $manifestPath = Join-Path $evidenceRoot 'SHA256SUMS.txt'
+          $inventoryOutcome = 'NOT_RUN'
+          $overallStatus = 'NOT_RUN'
+          $cngStatus = 'NOT_RUN'
+          $signToolStatus = 'NOT_RUN'
+          $osStatus = 'NOT_RUN'
+          $sourceStatus = 'NOT_RUN'
+          $artifactUploadStatus = 'NOT_RUN'
+          $manifestAvailable = $false
+          $queryErrors = [Collections.Generic.List[string]]::new()
+          $missingRequired = [Collections.Generic.List[string]]::new()
+          $componentRows = [Collections.Generic.List[object]]::new()
           $sourceRows = [Collections.Generic.List[object]]::new()
-          function Get-SafePropertyValue {
-            param([object]$InputObject, [string]$PropertyName)
-            if ($null -eq $InputObject) { return $null }
-            $property = $InputObject.PSObject.Properties[$PropertyName]
-            if ($null -eq $property) { return $null }
-            return $property.Value
-          }
-          function Save-PublicSource {
-            param([string]$Name, [string]$Uri)
-            $destination = Join-Path $sourcesRoot $Name
-            try {
-              Invoke-WebRequest -Uri $Uri -OutFile $destination -UseBasicParsing -TimeoutSec 45
-              $item = Get-Item -LiteralPath $destination
-              return [ordered]@{
-                name = $Name
-                uri = $Uri
-                fetch_status = 'FETCHED'
-                bytes = $item.Length
-                sha256 = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-              }
-            } catch {
-              $bytes = $null
-              $hash = $null
-              if (Test-Path -LiteralPath $destination -PathType Leaf) {
-                $item = Get-Item -LiteralPath $destination
-                $bytes = $item.Length
-                $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-              }
-              return [ordered]@{
-                name = $Name
-                uri = $Uri
-                fetch_status = 'FAILED'
-                error_type = $_.Exception.GetType().FullName
-                partial_bytes = $bytes
-                partial_sha256 = $hash
-              }
-            }
-          }
-          $imageTagVersion = $env:ImageVersion -replace '\.1$',''
-          $imageReadmeUri = "https://raw.githubusercontent.com/actions/runner-images/win22/$imageTagVersion/images/windows/Windows2022-Readme.md"
-          $workflowUri = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_SHA/.github/workflows/route-a-windows-2022.yml"
-          $sourceRows.Add((Save-PublicSource -Name 'runner-image-readme.md' -Uri $imageReadmeUri))
-          $sourceRows.Add((Save-PublicSource -Name 'microsoft-kb5143584.html' -Uri 'https://support.microsoft.com/en-au/servicing/os/windows-server/2026/12/kb5143584-windows-server-2022-security-update'))
-          $sourceRows.Add((Save-PublicSource -Name 'microsoft-kb5139776.html' -Uri 'https://support.microsoft.com/en-au/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776'))
-          $sourceRows.Add((Save-PublicSource -Name 'route-a-windows-2022.yml' -Uri $workflowUri))
-          $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-          $build = "$($os.CurrentBuildNumber).$($os.UBR)"
-          $expectedSignToolHash = '0d0189af3356554a462c2a60d0d59f6006b68d743f5c0cc93c530b083706f075'
-          $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Windows Kits\10\bin\10.0.26100.0\x64'
-          $signToolPath = Join-Path $sdkRoot 'signtool.exe'
-          $signTool = $null
-          if (Test-Path -LiteralPath $signToolPath -PathType Leaf) {
-            $signToolFile = Get-Item -LiteralPath $signToolPath
-            $signToolHash = (Get-FileHash -LiteralPath $signToolPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $signTool = [ordered]@{
-              path = $signToolPath
-              file_version = $signToolFile.VersionInfo.FileVersion
-              product_version = $signToolFile.VersionInfo.ProductVersion
-              sha256 = $signToolHash
-              matches_preserved_run4_hash = ($signToolHash -ceq $expectedSignToolHash)
-              signer_status = 'NOT_REEVALUATED; prior Run #4 static inventory reported Authenticode Valid'
-              authenticode_reverification = 'NOT_RUN'
-              certificate_chain = 'NOT_EVALUATED'
-              timestamp_and_revocation = 'NOT_EVALUATED'
-              executable_invocation = 'NOT_RUN'
-              provenance_disposition = 'BLOCKED_INDEPENDENT_MICROSOFT_SDK_ARTIFACT_CONTENT_MATCH_NOT_ESTABLISHED'
-              runtime_closure_disposition = 'BLOCKED_STATIC_INVENTORY_DOES_NOT_PROVE_RECURSIVE_OR_DYNAMIC_LOADER_BINDING'
-            }
-          } else {
-            $signTool = [ordered]@{
-              path = $signToolPath
-              present = $false
-              expected_sha256 = $expectedSignToolHash
-              executable_invocation = 'NOT_RUN'
-              provenance_disposition = 'BLOCKED_EXPECTED_SIGNTOOL_FILE_NOT_FOUND'
-              runtime_closure_disposition = 'BLOCKED_EXPECTED_SIGNTOOL_FILE_NOT_FOUND'
-            }
-          }
-          $moduleNames = @('wintrust.dll','softpub.dll','mssign32.dll','crypt32.dll','cryptnet.dll','mscat32.dll','bcrypt.dll','bcryptprimitives.dll','ncrypt.dll','secur32.dll','winhttp.dll')
-          $systemModules = [Collections.Generic.List[object]]::new()
-          foreach ($moduleName in $moduleNames) {
-            $modulePath = Join-Path $env:WINDIR "System32\$moduleName"
-            if (Test-Path -LiteralPath $modulePath -PathType Leaf) {
-              $moduleFile = Get-Item -LiteralPath $modulePath
-              $systemModules.Add([ordered]@{
-                name = $moduleName
-                path = $modulePath
-                file_version = $moduleFile.VersionInfo.FileVersion
-                product_version = $moduleFile.VersionInfo.ProductVersion
-                sha256 = (Get-FileHash -LiteralPath $modulePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                signature_reverification = 'NOT_RUN'
-              })
-            }
-          }
+          $sourceGate = $false
+          $optionalComponents = @(
+            [ordered]@{ id='github_cli'; required=$false; expected_scope='presence only'; status='NOT_RUN'; evidence_available=$false },
+            [ordered]@{ id='wintrust_policy_details'; required=$false; expected_scope='not required for static completeness'; status='NOT_RUN'; evidence_available=$false },
+            [ordered]@{ id='dotnet_runtime_details'; required=$false; expected_scope='not required for static completeness'; status='NOT_RUN'; evidence_available=$false },
+            [ordered]@{ id='windows_update_history'; required=$false; expected_scope='not required for static completeness'; status='NOT_RUN'; evidence_available=$false }
+          )
+          $registeredProviderCount = 0
           $providerRows = [Collections.Generic.List[object]]::new()
-          foreach ($providerRoot in @('HKLM:\SOFTWARE\Microsoft\Cryptography\Providers','HKLM:\SOFTWARE\Microsoft\Cryptography\Defaults\Provider')) {
-            if (Test-Path -LiteralPath $providerRoot) {
-              foreach ($providerKey in @(Get-ChildItem -LiteralPath $providerRoot -ErrorAction Stop)) {
-                $provider = Get-ItemProperty -LiteralPath $providerKey.PSPath -ErrorAction SilentlyContinue
-                $providerRows.Add([ordered]@{
-                  registry_key = $providerKey.Name
-                  name = Get-SafePropertyValue -InputObject $provider -PropertyName 'Name'
-                  image_path = Get-SafePropertyValue -InputObject $provider -PropertyName 'Image Path'
-                  provider_type = Get-SafePropertyValue -InputObject $provider -PropertyName 'Type'
-                  provider_name = Get-SafePropertyValue -InputObject $provider -PropertyName 'ProviderName'
-                })
+          $moduleRows = [Collections.Generic.List[object]]::new()
+          $publicFiles = [Collections.Generic.List[string]]::new()
+          $cngRoots = @(
+            'HKLM:\SOFTWARE\Microsoft\Cryptography\Providers',
+            'HKLM:\SOFTWARE\Microsoft\Cryptography\Defaults\Provider'
+          )
+          $requiredModules = @(
+            'wintrust.dll','softpub.dll','mssign32.dll','crypt32.dll','cryptnet.dll',
+            'mscat32.dll','bcrypt.dll','bcryptprimitives.dll','ncrypt.dll','secur32.dll','winhttp.dll'
+          )
+          # Exactly three unique public sources are authorized; workflow source is not packaged.
+          $sourceRegistry = @(
+            [ordered]@{ id='runner-image-readme'; file='runner-image-readme.md'; uri="https://raw.githubusercontent.com/actions/runner-images/win22/$($env:ImageVersion -replace '\.1$','')/images/windows/Windows2022-Readme.md"; marker='Windows Server 2022'; host='raw.githubusercontent.com' },
+            [ordered]@{ id='microsoft-kb5143584'; file='microsoft-kb5143584.html'; uri='https://support.microsoft.com/en-au/servicing/os/windows-server/2026/12/kb5143584-windows-server-2022-security-update'; marker='5143584'; host='support.microsoft.com' },
+            [ordered]@{ id='microsoft-kb5139776'; file='microsoft-kb5139776.html'; uri='https://support.microsoft.com/en-au/servicing/dotnetframework/microsoft-server/2022/2026/12/december-8-2026-5139776'; marker='5139776'; host='support.microsoft.com' }
+          )
+          try {
+            Set-StrictMode -Version Latest
+            New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
+            $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+            $build = [int]$os.CurrentBuildNumber
+            $ubr = [int]$os.UBR
+            $osStatus = if ($build -eq 20348 -and $ubr -ge 6019) { 'COMPLETE' } else { 'BLOCKED' }
+            $componentRows.Add([ordered]@{ id='windows_server_2022_build'; required=$true; status=$osStatus; observed="$build.$ubr"; expected='20348.6019 or later' })
+            if ($osStatus -ne 'COMPLETE') { $missingRequired.Add('windows_server_2022_build_threshold') }
+
+            $signToolPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+            $expectedSignToolHash = '0d0189af3356554a462c2a60d0d59f6006b68d743f5c0cc93c530b083706f075'
+            if (Test-Path -LiteralPath $signToolPath -PathType Leaf) {
+              $toolHash = (Get-FileHash -LiteralPath $signToolPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+              $signToolStatus = if ($toolHash -ceq $expectedSignToolHash) { 'COMPLETE' } else { 'BLOCKED' }
+              $componentRows.Add([ordered]@{ id='signtool_file'; required=$true; status=$signToolStatus; present=$true; sha256=$toolHash; expected_sha256=$expectedSignToolHash; execution='NOT_RUN' })
+              if ($signToolStatus -ne 'COMPLETE') { $missingRequired.Add('signtool_sha256_mismatch') }
+            } else {
+              $signToolStatus = 'BLOCKED'
+              $componentRows.Add([ordered]@{ id='signtool_file'; required=$true; status='BLOCKED'; present=$false; expected_sha256=$expectedSignToolHash; execution='NOT_RUN' })
+              $missingRequired.Add('signtool_file')
+            }
+
+            $signToolStatus = ($componentRows | Where-Object id -eq 'signtool_file').status
+
+            $registryQueryFailed = $false
+            foreach ($root in $cngRoots) {
+              try {
+                if (-not (Test-Path -LiteralPath $root -ErrorAction Stop)) {
+                  $componentRows.Add([ordered]@{ id="registry:$root"; required=$true; status='BLOCKED'; evidence_available=$false })
+                  $missingRequired.Add("registry:$root")
+                  continue
+                }
+                $keys = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop)
+                if ($keys.Count -eq 0) {
+                  $componentRows.Add([ordered]@{ id="registry:$root"; required=$true; status='PARTIAL'; evidence_available=$true; registered_count=0 })
+                  $missingRequired.Add("provider_registration:$root")
+                  continue
+                }
+                $rootId = [array]::IndexOf($cngRoots,$root) + 1
+                $rootQueryErrors = 0
+                $providerIndex = 0
+                $registeredProviderCount += $keys.Count
+                foreach ($key in $keys) {
+                  $providerIndex++
+                  $valueStatus = 'COMPLETE'
+                  try {
+                    Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop | Out-Null
+                  } catch {
+                    $valueStatus = 'BLOCKED'
+                    $rootQueryErrors++
+                    $registryQueryFailed = $true
+                    $queryErrors.Add("provider_value_query_failed:$($_.Exception.GetType().Name)")
+                  }
+                  $providerRows.Add([ordered]@{ registry_root_id=$rootId; provider_record_index=$providerIndex; registry_values_read_status=$valueStatus; evidence_available=($valueStatus -eq 'COMPLETE') })
+                }
+                $rootStatus = if ($rootQueryErrors -eq 0) { 'COMPLETE' } else { 'PARTIAL' }
+                $componentRows.Add([ordered]@{ id="registry:$root"; required=$true; status=$rootStatus; evidence_available=$true; registered_count=$keys.Count; query_error_count=$rootQueryErrors })
+              } catch {
+                $registryQueryFailed = $true
+                $queryErrors.Add("registry_query:${root}:$($_.Exception.GetType().Name)")
+                $componentRows.Add([ordered]@{ id="registry:$root"; required=$true; status='BLOCKED'; evidence_available=$false })
               }
             }
-          }
-          $trustProviderKeys = @()
-          $trustProviderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers'
-          if (Test-Path -LiteralPath $trustProviderRoot) {
-            $trustProviderKeys = @(Get-ChildItem -LiteralPath $trustProviderRoot -ErrorAction Stop | ForEach-Object { $_.Name })
-          }
-          $policyRows = [Collections.Generic.List[object]]::new()
-          foreach ($policyPath in @(
-            'HKLM:\SOFTWARE\Microsoft\Cryptography\Wintrust\Config',
-            'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Cryptography\Wintrust\Config',
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers\Software Publishing'
-          )) {
-            if (Test-Path -LiteralPath $policyPath) {
-              $policy = Get-ItemProperty -LiteralPath $policyPath -ErrorAction Stop
-              $selected = [ordered]@{}
-              foreach ($propertyName in @('State','EnableCertPaddingCheck','PolicyScope','Flags')) {
-                if ($policy.PSObject.Properties[$propertyName]) { $selected[$propertyName] = $policy.$propertyName }
-              }
-              $policyRows.Add([ordered]@{ registry_key = $policyPath; selected_values = $selected })
-            }
-          }
-          $frameworkRows = [Collections.Generic.List[object]]::new()
-          $ndpRoot = 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP'
-          if (Test-Path -LiteralPath $ndpRoot) {
-            foreach ($frameworkKey in @(Get-ChildItem -LiteralPath $ndpRoot -Recurse -ErrorAction SilentlyContinue)) {
-              $framework = Get-ItemProperty -LiteralPath $frameworkKey.PSPath -ErrorAction SilentlyContinue
-              $selected = [ordered]@{}
-              foreach ($propertyName in @('Version','Release','Install','SP')) {
-                if ($framework.PSObject.Properties[$propertyName]) { $selected[$propertyName] = $framework.$propertyName }
-              }
-              if ($selected.Count -gt 0) {
-                $frameworkRows.Add([ordered]@{ registry_key = $frameworkKey.Name; values = $selected })
+
+            $missingModules = [Collections.Generic.List[string]]::new()
+            foreach ($name in $requiredModules) {
+              $path = Join-Path $env:WINDIR "System32\$name"
+              try {
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop)) {
+                  $missingModules.Add($name)
+                  $moduleRows.Add([ordered]@{ name=$name; required=$true; status='BLOCKED'; present=$false })
+                  continue
+                }
+                $f = Get-Item -LiteralPath $path -ErrorAction Stop
+                $moduleRows.Add([ordered]@{ name=$name; required=$true; status='COMPLETE'; present=$true; file_version=$f.VersionInfo.FileVersion; sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant(); signature_reverification='NOT_RUN' })
+              } catch {
+                $queryErrors.Add("module_query:${name}:$($_.Exception.GetType().Name)")
+                $missingModules.Add($name)
+                $moduleRows.Add([ordered]@{ name=$name; required=$true; status='BLOCKED'; present=$false })
               }
             }
-          }
-          $dotnetRows = [Collections.Generic.List[object]]::new()
-          foreach ($programRoot in @(
-            [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles),
-            [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-          )) {
-            if ([string]::IsNullOrWhiteSpace($programRoot)) { continue }
-            foreach ($runtimeName in @('Microsoft.NETCore.App','Microsoft.AspNetCore.App','Microsoft.WindowsDesktop.App')) {
-              $runtimeRoot = Join-Path $programRoot "dotnet\shared\$runtimeName"
-              if (Test-Path -LiteralPath $runtimeRoot -PathType Container) {
-                foreach ($runtimeDir in @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -ErrorAction SilentlyContinue)) {
-                  $dotnetRows.Add([ordered]@{ runtime = $runtimeName; architecture_root = $programRoot; installed_version_directory = $runtimeDir.Name })
+            if ($missingModules.Count -gt 0) { $missingRequired.AddRange([string[]]$missingModules.ToArray()) }
+            $moduleGate = $moduleRows.Count -eq 11 -and $missingModules.Count -eq 0
+
+            $ids = @($sourceRegistry | ForEach-Object id)
+            $uniqueIds = @($ids | Sort-Object -Unique)
+            $sourceGate = $sourceRegistry.Count -eq 3 -and $uniqueIds.Count -eq 3 -and
+              (@($uniqueIds) -join ',') -ceq 'microsoft-kb5139776,microsoft-kb5143584,runner-image-readme'
+            if (-not $sourceGate) { $queryErrors.Add('source_registry_id_set_mismatch') }
+            foreach ($source in $sourceRegistry) {
+              $row = [ordered]@{ id=$source.id; uri=$source.uri; status='BLOCKED'; file=$source.file; sha256=$null; bytes=0; marker_status='MISSING'; host_status='MISSING' }
+              $path = Join-Path $sourceRoot $source.file
+              try {
+                $initialUri = $null
+                if (-not [Uri]::TryCreate([string]$source.uri,[UriKind]::Absolute,[ref]$initialUri)) { throw 'source_uri_invalid' }
+                if ($initialUri.Scheme -cne 'https' -or $initialUri.Host -cne $source.host) { throw 'source_uri_not_allowlisted_https' }
+                $response = Invoke-WebRequest -Uri $initialUri.AbsoluteUri -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 45 -ErrorAction Stop
+                if ($null -eq $response -or $null -eq $response.BaseResponse -or $null -eq $response.BaseResponse.RequestMessage) { throw 'request_message_missing' }
+                $finalUri = $response.BaseResponse.RequestMessage.RequestUri
+                if ($null -eq $finalUri -or $finalUri -isnot [Uri] -or -not $finalUri.IsAbsoluteUri) { throw 'response_request_uri_invalid' }
+                if ($finalUri.Scheme -cne 'https' -or $finalUri.Host -cne $source.host) { throw 'final_uri_not_allowlisted_https' }
+                if ($finalUri.AbsoluteUri -cne $initialUri.AbsoluteUri) { throw 'redirect_not_permitted' }
+                $body = [string]$response.Content
+                $contentType = [string]$response.Headers['Content-Type']
+                if ($response.StatusCode -ne 200) { throw 'http_status_not_200' }
+                if ($finalUri.Host -cne $source.host) { throw 'final_host_not_allowlisted' }
+                if ($contentType -notmatch '^(text/|application/xhtml\+xml)') { throw 'content_type_not_text' }
+                if ([string]::IsNullOrWhiteSpace($body) -or $body -notmatch [regex]::Escape($source.marker)) { throw 'expected_marker_missing' }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                [IO.File]::WriteAllBytes($path,$bytes)
+                $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                $row.status='COMPLETE'; $row.sha256=$hash; $row.bytes=$bytes.Length; $row.content_type=$contentType; $row.marker_status='PASS'; $row.host_status='PASS'
+                $sourceRows.Add($row)
+                $publicFiles.Add($path)
+              } catch {
+                if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+                $row.status='BLOCKED'; $row.marker_status='FAIL'; $row.error=$_.Exception.GetType().Name
+                $sourceRows.Add($row)
+                $queryErrors.Add("public_source:$($source.id):$($_.Exception.GetType().Name)")
+              }
+            }
+            $sourceStatus = if ($sourceGate -and $sourceRows.Count -eq 3 -and @($sourceRows | Where-Object status -eq 'COMPLETE').Count -eq 3) { 'COMPLETE' } else { 'BLOCKED' }
+            if ($sourceStatus -ne 'COMPLETE') { $missingRequired.Add('three_public_source_registry') }
+            $cngStatus = if (-not $registryQueryFailed -and $moduleGate -and @($componentRows | Where-Object { $_.id -like 'registry:*' -and $_.status -eq 'COMPLETE' }).Count -eq 2 -and $registeredProviderCount -gt 0 -and @($providerRows | Where-Object registry_values_read_status -ne 'COMPLETE').Count -eq 0) { 'COMPLETE' } elseif ($registeredProviderCount -gt 0 -or $moduleRows.Count -gt 0) { 'PARTIAL' } else { 'BLOCKED' }
+            if ($cngStatus -ne 'COMPLETE') { $missingRequired.Add('complete_cng_registry_and_11_system_modules') }
+
+            $allMandatory = $osStatus -eq 'COMPLETE' -and $signToolStatus -eq 'COMPLETE' -and $cngStatus -eq 'COMPLETE' -and $sourceStatus -eq 'COMPLETE' -and $missingRequired.Count -eq 0 -and $queryErrors.Count -eq 0
+            $overallStatus = if ($allMandatory) { 'COMPLETE' } else { 'BLOCKED' }
+            $inventoryOutcome = if ($allMandatory) { 'SUCCESS' } else { 'FAILURE' }
+          } catch {
+            $queryErrors.Add("inventory_exception:$($_.Exception.GetType().Name)")
+            $overallStatus = 'BLOCKED'
+            $inventoryOutcome = 'FAILURE'
+          } finally {
+            $evidence = [ordered]@{
+              schema='SA01_ROUTE_A_STATIC_INVENTORY_R2'
+              timestamp_utc=[DateTime]::UtcNow.ToString('o')
+              run_id=$env:RUN_ID; run_attempt=$env:RUN_ATTEMPT; commit_sha=$env:COMMIT_SHA
+              workflow_sha=$env:WORKFLOW_SHA; repository=$env:REPOSITORY; ref=$env:REF; event_name=$env:EVENT_NAME; workflow_ref=$env:WORKFLOW_REF
+              inventory_step_outcome=$inventoryOutcome; overall_inventory_status=$overallStatus
+              cng_static_inventory=$cngStatus; cng_runtime_inventory='NOT_RUN'
+              required_cng_modules=$requiredModules; modules=$moduleRows.ToArray()
+              required_registry_roots=$cngRoots; providers=$providerRows.ToArray()
+              components=$componentRows.ToArray(); optional_components=$optionalComponents; missing_required_components=@($missingRequired.ToArray()); query_errors=@($queryErrors.ToArray())
+              source_registry_expected_ids=@('runner-image-readme','microsoft-kb5143584','microsoft-kb5139776')
+              source_registry_policy='Exactly three unique public sources'; source_registry_count_expected=3; source_registry_ids_actual=@($sourceRows | ForEach-Object id)
+              source_registry_unique_count=@(@($sourceRows | ForEach-Object id | Sort-Object -Unique)).Count
+              public_sources=$sourceRows.ToArray()
+              file_sha256_inventory='COMPUTED_FOR_ALLOWLISTED_FILES_ONLY'
+              signature_verification='NOT_RUN'; certificate_chain_validation='NOT_RUN'; timestamp_verification='NOT_RUN'; revocation_verification='NOT_RUN'; candidate_execution='NOT_RUN'
+              independent_trust_anchor='NOT_ESTABLISHED'; runtime_binding='NOT_ESTABLISHED'
+              data_transfer_control='BLOCKED'; production_authorization='NOT_GRANTED'
+            }
+            try {
+              New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
+              $json = $evidence | ConvertTo-Json -Depth 12
+              [IO.File]::WriteAllText($evidencePath,$json,[Text.UTF8Encoding]::new($false))
+              $hashLines = [Collections.Generic.List[string]]::new()
+              $allowed = @('evidence.json','public-sources/runner-image-readme.md','public-sources/microsoft-kb5143584.html','public-sources/microsoft-kb5139776.html')
+              foreach ($name in $allowed) {
+                $path = Join-Path $evidenceRoot $name
+                if (Test-Path -LiteralPath $path -PathType Leaf) {
+                  $hashLines.Add("$( (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() )  $name")
                 }
               }
-            }
-          }
-          $hotfixRows = @()
-          $hotfixStatus = 'UNAVAILABLE'
-          try {
-            $hotfixRows = @(Get-HotFix -ErrorAction Stop | ForEach-Object {
-              [ordered]@{ id = $_.HotFixID; installed_on = $(if ($null -eq $_.InstalledOn) { $null } else { $_.InstalledOn.ToString('yyyy-MM-dd') }) }
-            })
-            $hotfixStatus = 'READ'
-          } catch {
-            $hotfixStatus = "ERROR:$($_.Exception.GetType().Name)"
-          }
-          $cbsRows = @()
-          $cbsStatus = 'UNAVAILABLE'
-          $cbsRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'
-          if (Test-Path -LiteralPath $cbsRoot) {
-            try {
-              $cbsRows = @(Get-ChildItem -LiteralPath $cbsRoot -ErrorAction Stop |
-                Where-Object { $_.PSChildName -match 'KB5143584|KB5139776|KB5133464' } |
-                ForEach-Object { $_.PSChildName })
-              $cbsStatus = 'READ'
+              [IO.File]::WriteAllLines($manifestPath,$hashLines,[Text.UTF8Encoding]::new($false))
+              $manifestAvailable = (Test-Path -LiteralPath $evidencePath -PathType Leaf) -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)
+              $env:SA01_INVENTORY_STATUS=$overallStatus
+              $env:SA01_INVENTORY_OUTCOME=$inventoryOutcome
+              $env:SA01_MANIFEST_AVAILABLE=[string]$manifestAvailable
+              "inventory_status=$overallStatus" >> $env:GITHUB_OUTPUT
+              "inventory_outcome=$inventoryOutcome" >> $env:GITHUB_OUTPUT
+              "manifest_available=$($manifestAvailable.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+              Write-Host "CNG_STATIC_INVENTORY=$cngStatus"
+              Write-Host "SOURCE_REGISTRY_ID_MATCH=$(if ($sourceGate) { '3/3' } else { '0/3' })"
+              Write-Host "INVENTORY_STATUS=$overallStatus"
             } catch {
-              $cbsStatus = "ERROR:$($_.Exception.GetType().Name)"
+              Write-Error "evidence_finalize_failed:$($_.Exception.GetType().Name)"
+              $env:SA01_INVENTORY_STATUS='BLOCKED'
+              $env:SA01_INVENTORY_OUTCOME='FAILURE'
+              $env:SA01_MANIFEST_AVAILABLE='false'
+              exit 1
             }
           }
-          $updateRows = foreach ($kb in @('KB5143584','KB5139776','KB5133464')) {
-            $hotfixMatches = @($hotfixRows | Where-Object { $_.id -eq $kb })
-            $packageMatches = @($cbsRows | Where-Object { $_ -match [regex]::Escape($kb) })
-            [ordered]@{
-              kb = $kb
-              hotfix_records = $hotfixMatches
-              servicing_package_names = $packageMatches
-              recorded_presence = $(if ($hotfixMatches.Count -gt 0 -or $packageMatches.Count -gt 0) { 'FOUND' } else { 'NOT_FOUND_IN_QUERIED_INVENTORY' })
-            }
-          }
-          $signToolAdvisory = 'BLOCKED_APPLICABLE_MSRC_ADVISORY_SET_AND_COMPONENT_VERSION_MAPPING_NOT_ESTABLISHED'
-          $dotnetAdvisory = 'BLOCKED_FULL_APPLICABILITY_NOT_ESTABLISHED; targeted KB inventory and official source snapshots are recorded'
-          $evidence = [ordered]@{
-            scope = 'PUBLIC_GITHUB_HOSTED_RUNNER_STATIC_INVENTORY_ONLY'
-            collected_utc = [DateTime]::UtcNow.ToString('o')
-            repository = $env:GITHUB_REPOSITORY
-            workflow_name = $env:GITHUB_WORKFLOW
-            workflow_ref = $env:GITHUB_WORKFLOW_REF
-            workflow_commit = $env:GITHUB_WORKFLOW_SHA
-            source_commit = $env:GITHUB_SHA
-            run_id = $env:GITHUB_RUN_ID
-            run_attempt = $env:GITHUB_RUN_ATTEMPT
-            job_name = $env:GITHUB_JOB
-            runner_os = $env:RUNNER_OS
-            runner_arch = $env:RUNNER_ARCH
-            image_os = $env:ImageOS
-            image_version = $env:ImageVersion
-            windows_product = $os.ProductName
-            windows_build = $build
-            required_windows_build = '20348.6019'
-            os_build_gate = $(if ($os.CurrentBuildNumber -ceq '20348' -and $os.UBR -is [int] -and $os.UBR -ge 6019) { 'PASS' } else { 'FAIL' })
-            preserved_run4 = [ordered]@{
-              run_id = '50319035282'
-              job_id = '155216681047'
-              commit = '6a6b976bd3c869eed219dcadf5bfc4c48a3f4aab'
-              signtool_sha256 = $expectedSignToolHash
-              signtool_version = '10.0.26100.9457'
-              recorded_authenticode_status = 'Valid; prior Run #4 static inventory only'
-            }
-            signtool = $signTool
-            signtool_advisory_clearance = $signToolAdvisory
-            windows_security_update_inventory = [ordered]@{
-              hotfix_query = $hotfixStatus
-              servicing_registry_query = $cbsStatus
-              records = @($updateRows)
-              official_sources = @('KB5143584 Windows Server 2022 security update','KB5139776 .NET Framework 3.5, 4.8 and 4.8.1 security and cumulative update')
-            }
-            dotnet_framework_registry_inventory = @($frameworkRows)
-            dotnet_shared_runtime_directories = @($dotnetRows)
-            dotnet_runtime_inventory_disposition = 'COMPLETE_STATIC_MACHINE_FRAMEWORK_REGISTRY_AND_STANDARD_RUNTIME_ROOTS_ONLY; loaded runtime binding not run'
-            dotnet_advisory_clearance = $dotnetAdvisory
-            cng_registered_providers = @($providerRows)
-            wintrust_provider_registry_keys = @($trustProviderKeys)
-            wintrust_policy_registry_values = @($policyRows)
-            windows_trust_and_crypto_system_modules = @($systemModules)
-            cng_static_inventory_disposition = $(if ($providerRows.Count -gt 0 -and $systemModules.Count -ge 5) { 'COMPLETE_STATIC_REGISTRY_AND_BINARY_METADATA_INVENTORY' } else { 'BLOCKED_REQUIRED_REGISTRY_OR_SYSTEM_COMPONENT_INVENTORY_INCOMPLETE' })
-            cng_runtime_inventory_disposition = 'BLOCKED_LOADED_MODULE_AND_OPERATION_BINDING_NOT_PROVEN_WITHOUT_AUTHORIZED_CRYPTOGRAPHIC_OPERATION'
-            runtime_binding = 'NOT_ESTABLISHED; inventory does not prove loaded modules, recursive/API-set resolution, dynamic loads, arguments or effective policy'
-            public_source_snapshots = @($sourceRows)
-            evidence_artifact_contents = 'PUBLIC_RUNNER_AND_VENDOR_METADATA_ONLY; no JARVIS internal material'
-            signtool_execution = 'NOT_RUN'
-            candidate_verifier_execution = 'NOT_RUN'
-            cosign_execution = 'NOT_RUN'
-            kms_verification = 'NOT_RUN'
-            system_settings_modified = 'NO'
-            repository_source_checked_out = 'NO'
-            production_authorization = 'NOT_GRANTED'
-          }
-          $evidencePath = Join-Path $evidenceRoot 'evidence.json'
-          $evidence | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $evidencePath -Encoding utf8
-          $manifestPath = Join-Path $evidenceRoot 'SHA256SUMS.txt'
-          $manifestLines = foreach ($file in @(Get-ChildItem -LiteralPath $evidenceRoot -File -Recurse | Sort-Object FullName)) {
-            $relativePath = $file.FullName.Substring($evidenceRoot.Length + 1).Replace('\','/')
-            $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$digest  $relativePath"
-          }
-          $manifestLines | Set-Content -LiteralPath $manifestPath -Encoding ascii
-          Write-Host "EVIDENCE_DIRECTORY=$evidenceRoot"
-          Write-Host "EVIDENCE_JSON_SHA256=$((Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash.ToLowerInvariant())"
-          Write-Host "SHA256SUMS_SHA256=$((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant())"
-          Write-Host "SIGNTOOL_PROVENANCE=$($signTool.provenance_disposition)"
-          Write-Host "SIGNTOOL_RUNTIME_CLOSURE=$($signTool.runtime_closure_disposition)"
-          Write-Host "SIGNTOOL_ADVISORY_CLEARANCE=$signToolAdvisory"
-          Write-Host "CNG_STATIC_INVENTORY=$($evidence.cng_static_inventory_disposition)"
-          Write-Host "CNG_RUNTIME_INVENTORY=$($evidence.cng_runtime_inventory_disposition)"
-          Write-Host "DOTNET_RUNTIME_INVENTORY=$($evidence.dotnet_runtime_inventory_disposition)"
-          Write-Host "DOTNET_ADVISORY_CLEARANCE=$dotnetAdvisory"
-          Write-Host 'CRYPTOGRAPHIC_EXECUTION=NOT_RUN'
-      - name: Upload public Windows evidence
+          if ($overallStatus -ne 'COMPLETE') { exit 1 }
+
+      - name: Upload allowlisted public evidence
         id: upload-evidence
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: sa01-windows-verifier-evidence-${{ github.run_id }}
-          path: ${{ runner.temp }}\sa01-windows-verifier-evidence
+          name: sa01-windows-public-evidence
           if-no-files-found: error
-          retention-days: 30
-          compression-level: 6
-      - name: Record evidence artifact metadata
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/sa01-evidence/evidence.json
+            ${{ runner.temp }}/sa01-evidence/SHA256SUMS.txt
+            ${{ runner.temp }}/sa01-evidence/public-sources/runner-image-readme.md
+            ${{ runner.temp }}/sa01-evidence/public-sources/microsoft-kb5143584.html
+            ${{ runner.temp }}/sa01-evidence/public-sources/microsoft-kb5139776.html
+
+      - name: Enforce final evidence gate
         if: always()
         shell: pwsh
         env:
-          SA01_ARTIFACT_DIGEST: ${{ steps.upload-evidence.outputs.artifact-digest }}
-          SA01_ARTIFACT_URL: ${{ steps.upload-evidence.outputs.artifact-url }}
+          INVENTORY_OUTCOME: ${{ steps.inventory.outcome }}
+          INVENTORY_STATUS: ${{ steps.inventory.outputs.inventory_status }}
+          MANIFEST_AVAILABLE: ${{ steps.inventory.outputs.manifest_available }}
+          UPLOAD_OUTCOME: ${{ steps.upload-evidence.outcome }}
+          RUNNER_TEMP: ${{ runner.temp }}
         run: |
-          $evidenceRoot = Join-Path $env:RUNNER_TEMP 'sa01-windows-verifier-evidence'
-          $manifestPath = Join-Path $evidenceRoot 'SHA256SUMS.txt'
-          $manifestHash = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { 'UNAVAILABLE' }
-          $summary = @(
-            '# SA-01 Windows verifier trust inventory'
-            ''
-            "- Run ID: $env:GITHUB_RUN_ID"
-            "- Job: $env:GITHUB_JOB"
-            "- Commit: $env:GITHUB_SHA"
-            "- Workflow commit: $env:GITHUB_WORKFLOW_SHA"
-            "- Artifact digest: $env:SA01_ARTIFACT_DIGEST"
-            "- Artifact URL: $env:SA01_ARTIFACT_URL"
-            "- SHA256SUMS SHA-256: $manifestHash"
-            '- SignTool, candidate verifier, Cosign and KMS execution: NOT RUN'
-            '- Reported inventory values are diagnostics, not independent trust acceptance.'
-          )
-          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-          Write-Host "GITHUB_ARTIFACT_DIGEST=$env:SA01_ARTIFACT_DIGEST"
-          Write-Host "GITHUB_ARTIFACT_URL=$env:SA01_ARTIFACT_URL"
-          Write-Host "SHA256SUMS_SHA256=$manifestHash"
+          $ErrorActionPreference = 'Stop'
+          $errors = [Collections.Generic.List[string]]::new()
+          if ($env:INVENTORY_OUTCOME -cne 'success') { $errors.Add('inventory_step_outcome_not_success') }
+          if ($env:INVENTORY_STATUS -cne 'COMPLETE') { $errors.Add('overall_inventory_not_complete') }
+          if ($env:MANIFEST_AVAILABLE -cne 'true') { $errors.Add('evidence_manifest_unavailable') }
+          if ($env:UPLOAD_OUTCOME -cne 'success') { $errors.Add('artifact_upload_not_success') }
+          $root = Join-Path $env:RUNNER_TEMP 'sa01-evidence'
+          $expectedNames = @('evidence.json','public-sources/runner-image-readme.md','public-sources/microsoft-kb5143584.html','public-sources/microsoft-kb5139776.html')
+          try {
+            $evidencePath = Join-Path $root 'evidence.json'
+            $manifestPath = Join-Path $root 'SHA256SUMS.txt'
+            $evidence = Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($evidence.overall_inventory_status -cne 'COMPLETE' -or $evidence.inventory_step_outcome -cne 'SUCCESS') { $errors.Add('evidence_inventory_status_invalid') }
+            if ((@($evidence.source_registry_ids_actual | Sort-Object) -join ',') -cne 'microsoft-kb5139776,microsoft-kb5143584,runner-image-readme') { $errors.Add('evidence_source_ids_invalid') }
+            if ($evidence.source_registry_count_expected -ne 3 -or $evidence.source_registry_unique_count -ne 3 -or @($evidence.public_sources | Where-Object status -eq 'COMPLETE').Count -ne 3) { $errors.Add('evidence_source_registry_count_invalid') }
+            $manifestLines = @(Get-Content -LiteralPath $manifestPath -ErrorAction Stop)
+            $manifestMap = @{}
+            foreach ($line in $manifestLines) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { $errors.Add('manifest_line_format_invalid'); continue }
+              if ($manifestMap.ContainsKey($Matches[2])) { $errors.Add('manifest_duplicate_path'); continue }
+              $manifestMap[$Matches[2]] = $Matches[1]
+            }
+            $expectedManifestNames = @($expectedNames | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf } | Sort-Object)
+            if ((@($manifestMap.Keys | Sort-Object) -join ',') -cne ($expectedManifestNames -join ',')) { $errors.Add('manifest_allowlist_mismatch') }
+            foreach ($name in $expectedManifestNames) {
+              $actualHash = (Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+              if ($manifestMap[$name] -cne $actualHash) { $errors.Add("manifest_hash_mismatch:$name") }
+            }
+            if ($expectedManifestNames.Count -ne $expectedNames.Count) { $errors.Add('allowlisted_evidence_file_missing') }
+          } catch {
+            $errors.Add("manifest_validation_failed:$($_.Exception.GetType().Name)")
+          }
+          if ($errors.Count -gt 0) {
+            Write-Error ($errors -join ';')
+            exit 1
+          }
+          Write-Host 'FINAL_DIAGNOSTIC_GATE=PASS'
