@@ -85,43 +85,106 @@ function Test-AdvisoryCoverage {
 }
 
 function Get-VerifiedArchiveManifest {
-  param([Parameter(Mandatory=$true)][IO.Compression.ZipArchive]$Archive,[Parameter(Mandatory=$true)][string]$ExpectedSha256,[long]$MaximumEntryBytes=50000000,[long]$MaximumTotalBytes=100000000)
+  param(
+    [Parameter(Mandatory=$true)][IO.Compression.ZipArchive]$Archive,
+    [Parameter(Mandatory=$true)][string]$ExpectedSha256,
+    [string]$ManifestPath='' ,
+    [long]$MaximumEntryBytes=50000000,
+    [long]$MaximumTotalBytes=100000000
+  )
   if($ExpectedSha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'invalid expected manifest SHA-256'}
   if($Archive.Entries.Count -lt 1 -or $Archive.Entries.Count -gt 2000){throw 'ZIP entry count limit'}
-  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$rootManifests=[Collections.Generic.List[object]]::new();$payload=[Collections.Generic.List[object]]::new();$total=[long]0
+  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $payload=[Collections.Generic.List[object]]::new()
+  $total=[long]0
+  $rootManifests=@($Archive.Entries|Where-Object{$_.FullName -ceq 'SHA256SUMS' -or $_.FullName -ceq 'SHA256SUMS.txt'})
+  if([string]::IsNullOrWhiteSpace($ManifestPath)){
+    if($rootManifests.Count -ne 1){throw 'exactly one root SHA256SUMS or SHA256SUMS.txt required'}
+    $ManifestPath=[string]$rootManifests[0].FullName
+  }
+  if($ManifestPath -cnotin @('SHA256SUMS','SHA256SUMS.txt','evidence/SHA256SUMS')){throw 'unsupported explicit manifest path'}
+  if($ManifestPath -cin @('SHA256SUMS','SHA256SUMS.txt')){
+    if($rootManifests.Count -ne 1 -or $rootManifests[0].FullName -cne $ManifestPath){throw 'root SHA256SUMS manifest is missing or ambiguous'}
+  }elseif($ManifestPath -cne 'evidence/SHA256SUMS'){throw 'unsupported explicit manifest path'}
+  $manifestEntries=@($Archive.Entries|Where-Object{$_.FullName -ceq $ManifestPath})
+  if($manifestEntries.Count -ne 1){throw 'explicit SHA256SUMS manifest is missing or ambiguous'}
+  $manifest=$manifestEntries[0]
+  if($manifest.FullName.EndsWith('/') -or $manifest.FullName.EndsWith([string][char]92)){throw 'SHA256SUMS manifest is not a file'}
   foreach($entry in $Archive.Entries){
-    $name=ConvertTo-SafeZipPath $entry.FullName;$key=$name.TrimEnd('/')
+    $name=ConvertTo-SafeZipPath $entry.FullName
+    $key=$name.TrimEnd('/')
     if(-not $seen.Add($key)){throw 'duplicate ZIP path'}
     if((($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000){throw 'ZIP symlink rejected'}
     $isDirectory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith([string][char]92)
-    if(-not $isDirectory){$total+=[long]$entry.Length;if($entry.Length -gt $MaximumEntryBytes -or $total -gt $MaximumTotalBytes){throw 'ZIP expansion limit'}}
-    $leaf=[IO.Path]::GetFileName($key)
-    if($leaf -ceq 'SHA256SUMS' -or $leaf -ceq 'SHA256SUMS.txt'){
-      if($key -cne $leaf){throw 'SHA256SUMS manifest must be at artifact root'}
-      $rootManifests.Add($entry)|Out-Null
-    }elseif(-not $isDirectory){$payload.Add($entry)|Out-Null}
+    if(-not $isDirectory){
+      $total+=[long]$entry.Length
+      if($entry.Length -gt $MaximumEntryBytes -or $total -gt $MaximumTotalBytes){throw 'ZIP expansion limit'}
+      if($entry.FullName -cne $ManifestPath){$payload.Add($entry)|Out-Null}
+    }
   }
-  if($rootManifests.Count -eq 0){throw 'supported SHA256SUMS or SHA256SUMS.txt manifest missing at artifact root'}
-  if($rootManifests.Count -ne 1){throw 'ambiguous root SHA256SUMS manifests'}
-  $manifest=$rootManifests[0];$stream=$manifest.Open();try{$manifestHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$stream.Dispose()}
+  $stream=$manifest.Open()
+  try{$manifestHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$stream.Dispose()}
   if($manifestHash -ne $ExpectedSha256.ToLowerInvariant()){throw 'SHA256SUMS manifest hash mismatch'}
   $reader=[IO.StreamReader]::new($manifest.Open(),[Text.UTF8Encoding]::new($false,$true),$true)
-  try{$text=$reader.ReadToEnd()}finally{$reader.Dispose()}
+  try{$manifestText=$reader.ReadToEnd()}finally{$reader.Dispose()}
   $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-  foreach($line in $text.Split([char]10)){
-    $line=$line.TrimEnd([char]13);if([string]::IsNullOrWhiteSpace($line)){continue}
+  foreach($line in $manifestText.Split([char]10)){
+    $line=$line.TrimEnd([char]13)
+    if([string]::IsNullOrWhiteSpace($line)){continue}
     if($line -notmatch '^(?<sha>[A-Fa-f0-9]{64})  (?<path>.+)$'){throw 'malformed SHA256SUMS line'}
-    $path=ConvertTo-SafeZipPath $Matches.path;$pathKey=$path.TrimEnd('/')
+    $path=ConvertTo-SafeZipPath $Matches.path
+    $pathKey=$path.TrimEnd('/')
     if(-not $map.TryAdd($pathKey,$Matches.sha.ToLowerInvariant())){throw 'duplicate SHA256SUMS path'}
   }
   if($map.Count -ne $payload.Count){throw 'SHA256SUMS coverage mismatch'}
   foreach($entry in $payload){
     $path=(ConvertTo-SafeZipPath $entry.FullName).TrimEnd('/')
     if(-not $map.ContainsKey($path)){throw ('SHA256SUMS missing '+$path)}
-    $stream=$entry.Open();try{$actual=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$stream.Dispose()}
+    $stream=$entry.Open()
+    try{$actual=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$stream.Dispose()}
     if($actual -ne $map[$path]){throw ('SHA256SUMS mismatch '+$path)}
   }
-  return [pscustomobject]@{Entry=$manifest;Name=$manifest.FullName;Sha256=$manifestHash;PayloadFiles=$payload.Count;VerifiedFiles=$map.Count;Result='PASS'}
+  return [pscustomobject]@{Entry=$manifest;Name=$manifest.FullName;Sha256=$manifestHash;PathBase='archive-root';PayloadFiles=$payload.Count;VerifiedFiles=$map.Count;ExpandedBytes=$total;Result='PASS'}
+}
+
+function Expand-VerifiedArchive {
+  param(
+    [Parameter(Mandatory=$true)][string]$ArchivePath,
+    [Parameter(Mandatory=$true)][string]$ExpectedArchiveSha256,
+    [string]$ManifestPath='' ,
+    [string]$ExpectedManifestSha256='',
+    [Parameter(Mandatory=$true)][string]$Destination,
+    [long]$MaximumArchiveBytes=100000000,
+    [long]$MaximumEntryBytes=50000000,
+    [long]$MaximumTotalBytes=100000000
+  )
+  if($ExpectedArchiveSha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'invalid expected archive SHA-256'}
+  if(-not(Test-Path -LiteralPath $ArchivePath -PathType Leaf)){throw 'artifact ZIP missing'}
+  $archiveItem=Get-Item -LiteralPath $ArchivePath -Force
+  if(($archiveItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'artifact ZIP reparse point rejected'}
+  if($archiveItem.Length -gt $MaximumArchiveBytes){throw 'artifact ZIP size limit'}
+  $archiveHash=(Get-FileHash -LiteralPath $archiveItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  if($archiveHash -cne $ExpectedArchiveSha256.ToLowerInvariant()){throw 'artifact ZIP SHA-256 mismatch'}
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip=[IO.Compression.ZipFile]::OpenRead($archiveItem.FullName)
+  try{
+    if([string]::IsNullOrWhiteSpace($ExpectedManifestSha256)){
+      $selected=@($zip.Entries|Where-Object{$_.FullName -ceq $ManifestPath})
+      if($selected.Count -ne 1){throw 'explicit SHA256SUMS manifest is missing or ambiguous'}
+      $stream=$selected[0].Open()
+      try{$ExpectedManifestSha256=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$stream.Dispose()}
+    }
+    $manifest=Get-VerifiedArchiveManifest -Archive $zip -ExpectedSha256 $ExpectedManifestSha256 -ManifestPath $ManifestPath -MaximumEntryBytes $MaximumEntryBytes -MaximumTotalBytes $MaximumTotalBytes
+    $entryCount=$zip.Entries.Count
+  }finally{$zip.Dispose()}
+  $destinationFull=[IO.Path]::GetFullPath($Destination)
+  if(Test-Path -LiteralPath $destinationFull){throw 'extraction destination already exists'}
+  $parent=[IO.Path]::GetDirectoryName($destinationFull)
+  if(-not(Test-Path -LiteralPath $parent -PathType Container)){throw 'extraction parent directory missing'}
+  $parentItem=Get-Item -LiteralPath $parent -Force
+  if(($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'extraction parent reparse point rejected'}
+  [IO.Compression.ZipFile]::ExtractToDirectory($archiveItem.FullName,$destinationFull)
+  return [pscustomobject]@{ArchivePath=$archiveItem.FullName;ArchiveSha256=$archiveHash;ArchiveBytes=$archiveItem.Length;ManifestPath=$manifest.Name;ManifestSha256=$manifest.Sha256;ManifestPathBase=$manifest.PathBase;PayloadFiles=$manifest.PayloadFiles;VerifiedFiles=$manifest.VerifiedFiles;EntryCount=$entryCount;ExpandedBytes=$manifest.ExpandedBytes;Destination=$destinationFull;Result='PASS'}
 }
 
 function ConvertTo-ComparableVersion {
@@ -457,25 +520,60 @@ function Get-WindowsServer2022ReleaseRows {
 function Get-WindowsSupportKbEvidence {
   param([string]$Html,[string]$CatalogHtml,[string]$ExpectedKb,[object]$ReleaseRow,[string]$SupportSha256,[string]$CatalogSha256,[string]$ReleaseHistorySha256)
   foreach($hash in @($SupportSha256,$CatalogSha256,$ReleaseHistorySha256)){if($hash -notmatch '^[a-f0-9]{64}$'){throw 'Windows KB evidence source digest missing'}}
-  $text=[Net.WebUtility]::HtmlDecode([regex]::Replace($Html,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ');$text=[regex]::Replace($text,'\s+',' ').Trim()
+  $text=[Net.WebUtility]::HtmlDecode([regex]::Replace($Html,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ')
+  $text=[regex]::Replace($text,'\s+',' ').Trim()
   if($ExpectedKb -notmatch '^KB\d{6,8}$' -or $ReleaseRow.kb -ine $ExpectedKb){throw 'Windows KB is not bound to release-history row'}
   if($text -notmatch ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b') -or $text -notmatch '(?i)Applies To\s+Windows Server 2022' -or $text -notmatch ('(?i)OS Build\s+'+[regex]::Escape([string]$ReleaseRow.build))){throw 'Microsoft Support KB product/build identity mismatch'}
   $cumulative=($text -match '(?i)\bcumulative\b')
-  $supportUri=$null;if(-not [uri]::TryCreate([string]$ReleaseRow.source_url,[UriKind]::Absolute,[ref]$supportUri) -or $supportUri.Scheme -ne 'https' -or $supportUri.Host -ne 'support.microsoft.com'){throw 'Microsoft Support source URL is not an exact trusted host'}
+  $supportUri=$null
+  if(-not [uri]::TryCreate([string]$ReleaseRow.source_url,[UriKind]::Absolute,[ref]$supportUri) -or $supportUri.Scheme -ne 'https' -or $supportUri.Host -ne 'support.microsoft.com'){throw 'Microsoft Support source URL is not an exact trusted host'}
   $catalogRows=[Collections.Generic.List[object]]::new()
   foreach($tr in [regex]::Matches($CatalogHtml,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>')){
     $cells=@([regex]::Matches($tr.Groups['row'].Value,'(?is)<t[dh]\b[^>]*>(?<cell>.*?)</t[dh]>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ').Trim()})
-    if($cells.Count -eq 0){continue};if($cells.Count -lt 3){throw 'Microsoft Update Catalog table row has fewer than three cells'};$titleMatches=[Collections.Generic.List[object]]::new();for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){$cellText=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim();if($cellText -match '(?i)\bCumulative Update\b' -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}}
-    if($titleMatches.Count -eq 0){continue};if($titleMatches.Count -ne 1){throw 'Microsoft Update Catalog row has ambiguous matching title cells'};$title=[string]$titleMatches[0].Text;$titleKbs=@([regex]::Matches($title,'(?i)\bKB(?<n>\d{6,8})\b')|ForEach-Object{'KB'+$_.Groups['n'].Value.ToUpperInvariant()}|Select-Object -Unique);if($titleKbs.Count -ne 1 -or $titleKbs[0] -cne $ExpectedKb){throw 'Microsoft Update Catalog title has missing, conflicting, or unexpected KB identity'};$products=$null;for($cellIndex=$titleMatches[0].Index+1;$cellIndex -lt $cells.Count;$cellIndex++){$productCandidate=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim();if($productCandidate){$products=$productCandidate;break}};if(-not $products){throw 'Microsoft Update Catalog matching title has no following product cell'}
-    $architectureMatches=@([regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')|ForEach-Object{$_.Groups['architecture'].Value.ToLowerInvariant()}|Select-Object -Unique);if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'};$architecture=[string]$architectureMatches[0];$productMatch=($products -ceq 'Microsoft Server operating system-21H2');$catalogCumulative=($title -match '(?i)\bCumulative Update\b')
-    if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'};if($architecture -cne 'x64'){throw 'Microsoft Update Catalog matching KB has unexpected architecture'};if(-not $catalogCumulative){throw 'Microsoft Update Catalog matching KB is not a cumulative update'};$catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture=$architecture;cumulative='YES'})|Out-Null
+    if($cells.Count -eq 0){continue}
+    $rowText=[regex]::Replace(($cells -join ' '),'\s+',' ').Trim()
+    if($rowText -notmatch ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){continue}
+    $identifierOnlyRow=$false
+    if($cells.Count -eq 1 -and $cells[0] -match '^\s*["'']?KB\d{6,8}["'']?\s*$'){$identifierOnlyRow=$true}
+    if($identifierOnlyRow){continue}
+    $hasUpdateContext=($rowText -match '(?i)\b(?:Cumulative|Security|Quality|Preview|Out-of-band)\s+Update\b')
+    $hasProductContext=($rowText -match '(?i)\bMicrosoft Server operating system-21H2\b|\bWindows Server 20\d{2}\b')
+    if(-not $hasUpdateContext -and -not $hasProductContext){throw 'Microsoft Update Catalog target KB row lacks update/product context'}
+    if($cells.Count -lt 3){throw 'Microsoft Update Catalog target KB row has fewer than three cells'}
+    $titleMatches=[Collections.Generic.List[object]]::new()
+    for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){
+      $cellText=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim()
+      if($cellText -match '(?i)\bCumulative Update\b' -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}
+    }
+    if($titleMatches.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous cumulative title'}
+    $title=[string]$titleMatches[0].Text
+    $titleKbs=@([regex]::Matches($title,'(?i)\bKB(?<n>\d{6,8})\b')|ForEach-Object{'KB'+$_.Groups['n'].Value.ToUpperInvariant()}|Select-Object -Unique)
+    if($titleKbs.Count -ne 1 -or $titleKbs[0] -cne $ExpectedKb){throw 'Microsoft Update Catalog title has missing, conflicting, or unexpected KB identity'}
+    $productCells=[Collections.Generic.List[string]]::new()
+    for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){
+      if($cellIndex -eq $titleMatches[0].Index){continue}
+      $productCandidate=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim()
+      if($productCandidate -match '(?i)^(?:Microsoft Server operating system-21H2|Windows Server 20\d{2})$'){$productCells.Add($productCandidate)|Out-Null}
+    }
+    if($productCells.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous product cell'}
+    $products=[string]$productCells[0]
+    $architectureMatches=@([regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')|ForEach-Object{$_.Groups['architecture'].Value.ToLowerInvariant()}|Select-Object -Unique)
+    if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'}
+    $architecture=[string]$architectureMatches[0]
+    $productMatch=($products -ceq 'Microsoft Server operating system-21H2')
+    $catalogCumulative=($title -match '(?i)\bCumulative Update\b')
+    if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'}
+    if($architecture -cne 'x64'){throw 'Microsoft Update Catalog matching KB has unexpected architecture'}
+    if(-not $catalogCumulative){throw 'Microsoft Update Catalog matching KB is not a cumulative update'}
+    $catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture=$architecture;cumulative='YES'})|Out-Null
   }
   if($catalogRows.Count -ne 1){throw 'Microsoft Update Catalog must contain exactly one matching KB/product/x64 cumulative row'}
   $catalogEvidence=$catalogRows[0]
   $includes=[Collections.Generic.List[string]]::new()
   foreach($m in [regex]::Matches($text,'(?i)(?:contains fixes and quality improvements from|includes (?:updates|fixes) from|improvements from)\s+(?:the\s+)?(?<kb>KB\d{6,8})')){$includes.Add($m.Groups['kb'].Value.ToUpperInvariant())|Out-Null}
   $includes=@($includes|Select-Object -Unique)
-  $hashInput=[Text.UTF8Encoding]::new($false).GetBytes(($SupportSha256+'|'+$CatalogSha256+'|'+$ReleaseHistorySha256));$combined=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($hashInput)).ToLowerInvariant()
+  $hashInput=[Text.UTF8Encoding]::new($false).GetBytes(($SupportSha256+'|'+$CatalogSha256+'|'+$ReleaseHistorySha256))
+  $combined=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($hashInput)).ToLowerInvariant()
   return [pscustomobject]@{kb=$ExpectedKb;product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=[string]$ReleaseRow.build;cumulative=if($cumulative -and $catalogCumulative){'YES'}else{'UNKNOWN'};includes_kbs=$includes;source_sha256=$combined;source_url=$ReleaseRow.source_url;support_sha256=$SupportSha256;catalog_sha256=$CatalogSha256;release_history_sha256=$ReleaseHistorySha256;catalog_title=$catalogEvidence.text;catalog_product=$catalogEvidence.product;catalog_architecture=$catalogEvidence.architecture;result=if($cumulative -and $catalogCumulative){'PASS'}else{'UNKNOWN'}}
 }
 
