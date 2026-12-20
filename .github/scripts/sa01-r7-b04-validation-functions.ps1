@@ -85,7 +85,7 @@ function Test-AdvisoryCoverage {
 }
 
 function Get-VerifiedArchiveManifest {
-  param([Parameter(Mandatory=$true)][IO.Compression.ZipArchive]$Archive,[Parameter(Mandatory=$true)][string]$ExpectedSha256)
+  param([Parameter(Mandatory=$true)][IO.Compression.ZipArchive]$Archive,[Parameter(Mandatory=$true)][string]$ExpectedSha256,[long]$MaximumEntryBytes=50000000,[long]$MaximumTotalBytes=100000000)
   if($ExpectedSha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'invalid expected manifest SHA-256'}
   if($Archive.Entries.Count -lt 1 -or $Archive.Entries.Count -gt 2000){throw 'ZIP entry count limit'}
   $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$rootManifests=[Collections.Generic.List[object]]::new();$payload=[Collections.Generic.List[object]]::new();$total=[long]0
@@ -94,7 +94,7 @@ function Get-VerifiedArchiveManifest {
     if(-not $seen.Add($key)){throw 'duplicate ZIP path'}
     if((($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000){throw 'ZIP symlink rejected'}
     $isDirectory=$entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith([string][char]92)
-    if(-not $isDirectory){$total+=[long]$entry.Length;if($entry.Length -gt 50000000 -or $total -gt 100000000){throw 'ZIP expansion limit'}}
+    if(-not $isDirectory){$total+=[long]$entry.Length;if($entry.Length -gt $MaximumEntryBytes -or $total -gt $MaximumTotalBytes){throw 'ZIP expansion limit'}}
     $leaf=[IO.Path]::GetFileName($key)
     if($leaf -ceq 'SHA256SUMS' -or $leaf -ceq 'SHA256SUMS.txt'){
       if($key -cne $leaf){throw 'SHA256SUMS manifest must be at artifact root'}
@@ -465,10 +465,10 @@ function Get-WindowsSupportKbEvidence {
   $catalogRows=[Collections.Generic.List[object]]::new()
   foreach($tr in [regex]::Matches($CatalogHtml,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>')){
     $cells=@([regex]::Matches($tr.Groups['row'].Value,'(?is)<t[dh]\b[^>]*>(?<cell>.*?)</t[dh]>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ').Trim()})
-    if($cells.Count -lt 2){continue};$title=[regex]::Replace([string]$cells[0],'\s+',' ').Trim();$products=[regex]::Replace([string]$cells[1],'\s+',' ').Trim()
-    if($title -notmatch ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){continue}
-    $productMatch=($products -ceq 'Microsoft Server operating system-21H2');$archMatch=($title -match '(?i)\bx64-based Systems?\b');$catalogCumulative=($title -match '(?i)\bCumulative Update\b')
-    if($productMatch -and $archMatch -and $catalogCumulative){$catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture='x64';cumulative='YES'})|Out-Null}
+    if($cells.Count -eq 0){continue};if($cells.Count -lt 3){throw 'Microsoft Update Catalog table row has fewer than three cells'};$titleMatches=[Collections.Generic.List[object]]::new();for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){$cellText=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim();if($cellText -match '(?i)\bCumulative Update\b' -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}}
+    if($titleMatches.Count -eq 0){continue};if($titleMatches.Count -ne 1){throw 'Microsoft Update Catalog row has ambiguous matching title cells'};$title=[string]$titleMatches[0].Text;$titleKbs=@([regex]::Matches($title,'(?i)\bKB(?<n>\d{6,8})\b')|ForEach-Object{'KB'+$_.Groups['n'].Value.ToUpperInvariant()}|Select-Object -Unique);if($titleKbs.Count -ne 1 -or $titleKbs[0] -cne $ExpectedKb){throw 'Microsoft Update Catalog title has missing, conflicting, or unexpected KB identity'};$products=$null;for($cellIndex=$titleMatches[0].Index+1;$cellIndex -lt $cells.Count;$cellIndex++){$productCandidate=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim();if($productCandidate){$products=$productCandidate;break}};if(-not $products){throw 'Microsoft Update Catalog matching title has no following product cell'}
+    $architectureMatches=@([regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')|ForEach-Object{$_.Groups['architecture'].Value.ToLowerInvariant()}|Select-Object -Unique);if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'};$architecture=[string]$architectureMatches[0];$productMatch=($products -ceq 'Microsoft Server operating system-21H2');$catalogCumulative=($title -match '(?i)\bCumulative Update\b')
+    if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'};if($architecture -cne 'x64'){throw 'Microsoft Update Catalog matching KB has unexpected architecture'};if(-not $catalogCumulative){throw 'Microsoft Update Catalog matching KB is not a cumulative update'};$catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture=$architecture;cumulative='YES'})|Out-Null
   }
   if($catalogRows.Count -ne 1){throw 'Microsoft Update Catalog must contain exactly one matching KB/product/x64 cumulative row'}
   $catalogEvidence=$catalogRows[0]
