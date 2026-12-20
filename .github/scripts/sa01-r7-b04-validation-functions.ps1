@@ -348,6 +348,20 @@ function Get-DotNetFixedVersionForCve {
   if(-not $field -or -not $m.$field){return [pscustomobject]@{Known=$false;InScope=$true;FixedVersion=$null;Rationale='per-CVE component fixed release missing'}}
   return [pscustomobject]@{Known=$true;InScope=$true;FixedVersion=[string]$m.$field;Rationale=('official CVE mapping fixed '+$ComponentKind+' at '+$m.$field)}
 }
+function Get-DotNetHistoricalNuGetDisposition {
+  param([string]$CveId,[object]$CveMap,[object[]]$RuntimeAssessment,[object[]]$NuGetAssessment,[string]$NuGetPackageVersion)
+  if($NuGetPackageVersion -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$'){return [pscustomobject]@{Status='UNKNOWN';Rationale='exact current NuGet.CommandLine.XPlat version is unavailable'}}
+  $nugetFix=Get-DotNetFixedVersionForCve -CveId $CveId -ComponentKind 'NuGetVerifier' -CveMap $CveMap
+  if($nugetFix.Known -and $nugetFix.InScope){
+    $direct=Get-ComponentAdvisoryDisposition -AffectedStatus 'Known Affected' -ActualVersion $NuGetPackageVersion -FixedVersion $nugetFix.FixedVersion
+    return [pscustomobject]@{Status=$direct.Status;Rationale=('historical NuGet verifier row assessed against exact package version '+$NuGetPackageVersion+': '+$direct.Rationale)}
+  }
+  $runtimeRows=@($RuntimeAssessment|Where-Object{[string]$_.advisory_id -ceq $CveId -and [string]$_.component_id -like 'Microsoft .NET runtime *'})
+  if($runtimeRows.Count -ne 1 -or $runtimeRows[0].status -ne 'FIXED'){return [pscustomobject]@{Status='UNKNOWN';Rationale='historical NuGet verifier alias has no unique fixed .NET runtime assessment for this CVE'}}
+  $packageRows=@($NuGetAssessment|Where-Object{[string]$_.component_id -ceq 'NuGet.CommandLine.XPlat' -and [string]$_.version -ceq $NuGetPackageVersion})
+  if($packageRows.Count -eq 0 -or @($packageRows|Where-Object{$_.status -notin @('FIXED','NOT_APPLICABLE_WITH_EVIDENCE')}).Count -gt 0){return [pscustomobject]@{Status='UNKNOWN';Rationale='exact NuGet.CommandLine.XPlat package advisory coverage is absent or unresolved'}}
+  return [pscustomobject]@{Status='FIXED';Rationale=('legacy NuGet-verifier row reconciled to fixed .NET runtime '+[string]$runtimeRows[0].version+' and complete exact NuGet.CommandLine.XPlat '+$NuGetPackageVersion+' advisory coverage')}
+}
 function Get-CvrfAdvisoryAssessment {
   param(
     [Parameter(Mandatory=$true)][xml]$Document,
@@ -412,20 +426,30 @@ function Get-CvrfAdvisoryAssessment {
 function Get-WindowsServer2022ReleaseRows {
   param([string]$Html,[string]$SourceSha256)
   if($SourceSha256 -notmatch '^[a-f0-9]{64}$'){throw 'Windows release history digest missing'}
-  $heading='';$tableHtml=$null
-  foreach($section in [regex]::Matches($Html,'(?is)<h2\b[^>]*>(?<h>.*?)</h2>(?<body>.*?)(?=<h2\b|$)')){$h=[Net.WebUtility]::HtmlDecode([regex]::Replace($section.Groups['h'].Value,'<[^>]+>',' ')).Trim();if($h -match '(?i)Windows Server 2022\s*\(OS build 20348\)'){$heading=$h;$table=[regex]::Match($section.Groups['body'].Value,'(?is)<table\b.*?</table>');if($table.Success){$tableHtml=$table.Value};break}}
-  if(-not $tableHtml){throw 'Windows Server 2022 release-history table missing'}
-  $rows=[Collections.Generic.List[object]]::new();$headers=@()
-  foreach($tr in [regex]::Matches($tableHtml,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>')){
-    $cells=@([regex]::Matches($tr.Groups['row'].Value,'(?is)<t[dh]\b[^>]*>(?<cell>.*?)</t[dh]>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'<[^>]+>',' ')).Replace([char]0xA0,' ').Trim()})
-    if($cells.Count -lt 5){continue}
-    if($cells[0] -match '(?i)servicing option'){$headers=$cells;continue}
-    $branch=[string]$cells[0];$type=[string]$cells[1];$build=[string]$cells[3];$kb=if($cells[4] -match '(?i)\bKB(?<n>\d{6,8})\b'){'KB'+$Matches.n}else{$null}
-    if($branch -cne 'LTSC' -or $type -notmatch '^\d{4}-\d{2}\s+(?:[A-Z]|OOB)$' -or $build -notmatch '^20348\.\d+$' -or -not $kb){continue}
-    $href=$null;$rowHtml=$tr.Groups['row'].Value
-    if($rowHtml -match '(?is)href\s*=\s*["''](?<url>https?://[^"'']+)["'']'){$candidate=$Matches.url;$u=$null;if([uri]::TryCreate($candidate,[UriKind]::Absolute,[ref]$u) -and $u.Scheme -eq 'https' -and $u.Host -eq 'support.microsoft.com'){$href=$u.AbsoluteUri}}
-    $rows.Add([pscustomobject]@{kb=$kb;product='Windows Server 2022';architecture='UNKNOWN';servicing_branch='LTSC';build=$build;update_type=$type;availability_date=[string]$cells[2];cumulative='UNKNOWN';includes_kbs=@();source_url=$href;source_sha256=$SourceSha256;catalog_sha256=$null;result=if($href){'RELEASE_HISTORY_MATCH'}else{'KB_SOURCE_URL_MISSING'}})|Out-Null
+  $expectedHeaders=@('Servicing option','Update type','Availability date','Build','KB article');$candidates=[Collections.Generic.List[object]]::new()
+  foreach($tableMatch in [regex]::Matches($Html,'(?is)<table\b[^>]*>.*?</table>')){
+    $prefix=$Html.Substring(0,$tableMatch.Index);$contextMatches=@([regex]::Matches($prefix,'(?is)<(?<tag>h[1-6]|summary)\b[^>]*>(?<context>.*?)</\k<tag>\s*>'));$contextText=''
+    if($contextMatches.Count -gt 0){$contextText=[Net.WebUtility]::HtmlDecode([regex]::Replace($contextMatches[-1].Groups['context'].Value,'<[^>]+>',' ')).Replace([char]0xA0,' ');$contextText=[regex]::Replace($contextText,'\s+',' ').Trim()}
+    if($contextText -notmatch '(?i)Windows Server 2022\s*\(OS build\s*20348\)'){continue}
+    $firstRow=[regex]::Match($tableMatch.Value,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>');if(-not $firstRow.Success){continue}
+    $headers=@([regex]::Matches($firstRow.Groups['row'].Value,'(?is)<th\b[^>]*>(?<cell>.*?)</th>')|ForEach-Object{[regex]::Replace([Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'<[^>]+>',' ')).Replace([char]0xA0,' '),'\s+',' ').Trim()})
+    if($headers.Count -ne $expectedHeaders.Count -or $tableMatch.Value -match '(?i)Hotpatch'){continue}
+    $headerMismatch=$false;for($i=0;$i -lt $expectedHeaders.Count;$i++){if($headers[$i] -cne $expectedHeaders[$i]){$headerMismatch=$true;break}};if($headerMismatch){continue}
+    $candidateRows=[Collections.Generic.List[object]]::new()
+    foreach($tr in [regex]::Matches($tableMatch.Value,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>')){
+      $cells=@([regex]::Matches($tr.Groups['row'].Value,'(?is)<td\b[^>]*>(?<cell>.*?)</td>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'<[^>]+>',' ')).Replace([char]0xA0,' ').Trim()})
+      if($cells.Count -eq 0){continue};if($cells.Count -ne 5){throw 'Windows Server 2022 release-history row column count mismatch'}
+      $branch=[string]$cells[0];$type=[string]$cells[1];$build=[string]$cells[3];$kb=if($cells[4] -match '(?i)\bKB(?<n>\d{6,8})\b'){'KB'+$Matches.n}else{$null}
+      if($branch -cne 'LTSC' -or $type -notmatch '^\d{4}-\d{2}\s+(?:[A-Z]|OOB)$' -or $build -notmatch '^20348\.\d+$' -or -not $kb){continue}
+      $href=$null;$rowHtml=$tr.Groups['row'].Value
+      if($rowHtml -match '(?is)href\s*=\s*["''](?<url>https?://[^"'']+)["'']'){$candidate=$Matches.url;$u=$null;if([uri]::TryCreate($candidate,[UriKind]::Absolute,[ref]$u) -and $u.Scheme -eq 'https' -and $u.Host -eq 'support.microsoft.com'){$href=$u.AbsoluteUri}}
+      $candidateRows.Add([pscustomobject]@{kb=$kb;product='Windows Server 2022';architecture='UNKNOWN';servicing_branch='LTSC';build=$build;update_type=$type;availability_date=[string]$cells[2];cumulative='UNKNOWN';includes_kbs=@();source_url=$href;source_sha256=$SourceSha256;catalog_sha256=$null;result=if($href){'RELEASE_HISTORY_MATCH'}else{'KB_SOURCE_URL_MISSING'}})|Out-Null
+    }
+    if($candidateRows.Count -gt 0){$candidates.Add(@($candidateRows.ToArray()))|Out-Null}
   }
+  if($candidates.Count -eq 0){throw 'Windows Server 2022 release-history table missing or product/build/branch/header context is not identified'}
+  if($candidates.Count -ne 1){throw 'ambiguous Windows Server 2022 LTSC release-history tables'}
+  $rows=[Collections.Generic.List[object]]::new();foreach($row in $candidates[0]){$rows.Add($row)|Out-Null}
   if($rows.Count -lt 2){throw 'Windows Server 2022 release-history rows incomplete'}
   $duplicates=@($rows|Group-Object kb|Where-Object{$_.Count -gt 1});if($duplicates.Count){throw 'duplicate Windows Server 2022 release-history KB rows'}
   return $rows.ToArray()
@@ -458,6 +482,8 @@ function Get-WindowsSupportKbEvidence {
 function Get-DotNetCveReleaseNoteEvidence {
   param([string]$Markdown,[string]$CveId,[object]$ReleaseEntry,[string]$SelectedSdkVersion,[string]$SourceSha256,[string]$SourceUrl,[string]$SelectedNuGetVersion)
   if($CveId -notmatch '^CVE-\d{4}-\d{4,}$' -or $SourceSha256 -notmatch '^[a-f0-9]{64}$' -or $SourceUrl -notmatch '^https://raw\.githubusercontent\.com/dotnet/core/'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release-note identity or source not trusted'}}
+  $releaseCves=@($ReleaseEntry.'cve-list'|Where-Object{[string]$_.'cve-id' -ceq $CveId})
+  if($releaseCves.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='CVE is not uniquely bound to this official .NET release metadata entry'}}
   $lines=@($Markdown -split '\r?\n'|Where-Object{$_ -match [regex]::Escape($CveId)})
   if($lines.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='release note does not contain exactly one CVE description'}}
   $line=[string]$lines[0];$scopes=[Collections.Generic.List[string]]::new()
@@ -465,7 +491,13 @@ function Get-DotNetCveReleaseNoteEvidence {
   if($line -match '(?i)\.NET\s+SDK'){$scopes.Add('DotNetSdk')|Out-Null}
   if($line -match '(?i)\.NET\s+runtime'){$scopes.Add('DotNetRuntime')|Out-Null}
   if($line -match '(?i)ASP\.NET Core' -and $scopes.Count -eq 0){$scopes.Add('OutsideVerifierRuntime')|Out-Null}
-  if($scopes.Count -eq 0){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='official release note does not identify exact verifier-runtime component scope';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
+  $scopeBasis='explicit component named by the official CVE release-note entry'
+  if($scopes.Count -eq 0 -and ($line -match '(?i)(?:\.NET\s+(?:Denial of Service|Remote Code Execution|Security Feature Bypass|Information Disclosure)|Microsoft QUIC\s+(?:Denial of Service|Remote Code Execution|Security Feature Bypass|Information Disclosure))')){
+    $sdkVersions=@($ReleaseEntry.sdks|Where-Object{[string]$_.version -ceq $SelectedSdkVersion});$runtimeVersion=[string]$ReleaseEntry.runtime.version
+    if($sdkVersions.Count -ne 1 -or $runtimeVersion -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='generic .NET CVE lacks a unique selected SDK and runtime version in its release metadata entry';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
+    $scopes.Add('DotNetSdk')|Out-Null;$scopes.Add('DotNetRuntime')|Out-Null;$scopeBasis='exact CVE is listed by the official .NET 10 release metadata; the bound release entry includes the selected SDK and matching runtime versions'
+  }
+  if($scopes.Count -eq 0){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='official release note and exact release metadata do not identify verifier-runtime component scope';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
   $sdkFixed=$null;$runtimeFixed=$null;$nugetFixed=$null
   if($scopes -contains 'DotNetSdk'){
     if($SelectedSdkVersion -notmatch '^\d+\.\d+\.\d+$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='selected SDK version is not comparable'}}
@@ -480,5 +512,5 @@ function Get-DotNetCveReleaseNoteEvidence {
     if($sdkInRelease.Count -ne 1){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='NuGet Client fixed release is not bound to the selected SDK release entry';line=$line;source_sha256=$SourceSha256;source_url=$SourceUrl}}
     $nugetFixed=$SelectedNuGetVersion;$null=ConvertTo-ComparableVersion $nugetFixed
   }
-  return [pscustomobject]@{Result='PASS';cve_id=$CveId;source='Microsoft .NET release notes';source_sha256=$SourceSha256;source_url=$SourceUrl;line=$line;scopes=@($scopes.ToArray());sdk_fixed_version=$sdkFixed;runtime_fixed_version=$runtimeFixed;nuget_fixed_version=$nugetFixed;release_version=[string]$ReleaseEntry.'release-version'}
+  return [pscustomobject]@{Result='PASS';cve_id=$CveId;source='Microsoft .NET release notes';source_sha256=$SourceSha256;source_url=$SourceUrl;line=$line;scopes=@($scopes.ToArray());scope_basis=$scopeBasis;sdk_fixed_version=$sdkFixed;runtime_fixed_version=$runtimeFixed;nuget_fixed_version=$nugetFixed;release_version=[string]$ReleaseEntry.'release-version'}
 }
