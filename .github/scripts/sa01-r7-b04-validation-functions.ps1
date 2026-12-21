@@ -1101,18 +1101,56 @@ function Get-WindowsServer2022ReleaseRows {
   $duplicates=@($rows|Group-Object kb|Where-Object{$_.Count -gt 1});if($duplicates.Count){throw 'duplicate Windows Server 2022 release-history KB rows'}
   return $rows.ToArray()
 }
+function Get-WindowsCatalogTitleIdentity {
+  param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Text)
+  $normalized=[Net.WebUtility]::HtmlDecode($Text)
+  $normalized=$normalized.Normalize([Text.NormalizationForm]::FormC).Replace([char]0x00A0,' ').Replace([char]0x202F,' ')
+  $normalized=[regex]::Replace($normalized,'\s+',' ').Trim()
+  $cumulative=($normalized -match '(?i)\bCumulative\s+Update\b' -or $normalized -match '(?i)Mise\s+à\s+jour\s+cumulative\b' -or $normalized -match '累積更新プログラム')
+  $security=($normalized -match '(?i)\bSecurity\s+Updates?\b' -or $normalized -match '(?i)Mise\s+à\s+jour\s+de\s+la\s+sécurité\b' -or $normalized -match 'セキュリティ')
+  $architectures=[Collections.Generic.List[string]]::new()
+  foreach($m in [regex]::Matches($normalized,'(?i)\b(?<architecture>x64|x86|arm64)-based\s+Systems?\b')){$architectures.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null}
+  foreach($m in [regex]::Matches($normalized,'(?i)\bpour\s+les\s+systèmes\s+(?<architecture>x64|x86|arm64)\b')){$architectures.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null}
+  foreach($m in [regex]::Matches($normalized,'(?i)\b(?<architecture>x64|x86|arm64)\s+ベース\s+システム用')){$architectures.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null}
+  return [pscustomobject]@{Normalized=$normalized;Cumulative=$cumulative;Security=$security;Architectures=@($architectures|Select-Object -Unique)}
+}
+
+function Get-WindowsCatalogUpdateIdentity {
+  param([Parameter(Mandatory=$true)][string]$RowHtml,[string]$ExpectedUpdateId='',[switch]$Required)
+  $guid='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  $rowTag=[regex]::Match($RowHtml,'(?is)^\s*<tr\b(?<attrs>[^>]*)>')
+  $rowId=[regex]::Match([string]$rowTag.Groups['attrs'].Value,'(?i)\bid\s*=\s*["''](?<id>'+ $guid +')_R\d+["'']')
+  $linkId=[regex]::Matches($RowHtml,'(?i)\bid\s*=\s*["''](?<id>'+ $guid +')_link["'']')
+  $onclickId=[regex]::Matches($RowHtml,'(?i)goToDetails\(\s*["''](?<id>'+ $guid +')["'']\s*\)')
+  $downloadId=[regex]::Matches($RowHtml,'(?is)<input\b(?=[^>]*\bid\s*=\s*["''](?<id>'+ $guid +')["''])[^>]*>')
+  $allIds=[Collections.Generic.List[string]]::new()
+  if($rowId.Success){$allIds.Add($rowId.Groups['id'].Value.ToLowerInvariant())|Out-Null}
+  foreach($m in $linkId){$allIds.Add($m.Groups['id'].Value.ToLowerInvariant())|Out-Null}
+  foreach($m in $onclickId){$allIds.Add($m.Groups['id'].Value.ToLowerInvariant())|Out-Null}
+  foreach($m in $downloadId){$allIds.Add($m.Groups['id'].Value.ToLowerInvariant())|Out-Null}
+  if($allIds.Count -eq 0 -and -not $Required -and [string]::IsNullOrWhiteSpace($ExpectedUpdateId)){return ''}
+  if(-not $rowId.Success -or $linkId.Count -ne 1 -or $onclickId.Count -ne 1 -or $downloadId.Count -ne 1){throw 'Microsoft Update Catalog target row lacks a unique structural Update ID binding'}
+  $uniqueIds=@($allIds|Select-Object -Unique)
+  if($uniqueIds.Count -ne 1){throw 'Microsoft Update Catalog target row contains conflicting Update IDs'}
+  if(-not [string]::IsNullOrWhiteSpace($ExpectedUpdateId)){
+    if($ExpectedUpdateId -notmatch ('^'+$guid+'$') -or $uniqueIds[0] -cne $ExpectedUpdateId.ToLowerInvariant()){throw 'Microsoft Update Catalog Update ID does not match the expected identity'}
+  }
+  return [string]$uniqueIds[0]
+}
+
 function Get-WindowsSupportKbEvidence {
-  param([string]$Html,[string]$CatalogHtml,[string]$ExpectedKb,[object]$ReleaseRow,[string]$SupportSha256,[string]$CatalogSha256,[string]$ReleaseHistorySha256)
+  param([string]$Html,[string]$CatalogHtml,[string]$ExpectedKb,[object]$ReleaseRow,[string]$SupportSha256,[string]$CatalogSha256,[string]$ReleaseHistorySha256,[string]$ExpectedUpdateId='', [switch]$RequireCatalogUpdateId)
   foreach($hash in @($SupportSha256,$CatalogSha256,$ReleaseHistorySha256)){if($hash -notmatch '^[a-f0-9]{64}$'){throw 'Windows KB evidence source digest missing'}}
   $text=[Net.WebUtility]::HtmlDecode([regex]::Replace($Html,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ')
   $text=[regex]::Replace($text,'\s+',' ').Trim()
   if($ExpectedKb -notmatch '^KB\d{6,8}$' -or $ReleaseRow.kb -ine $ExpectedKb){throw 'Windows KB is not bound to release-history row'}
   if($text -notmatch ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b') -or $text -notmatch '(?i)Applies To\s+Windows Server 2022' -or $text -notmatch ('(?i)OS Build\s+'+[regex]::Escape([string]$ReleaseRow.build))){throw 'Microsoft Support KB product/build identity mismatch'}
-  $cumulative=($text -match '(?i)\bcumulative\b')
+  $supportIdentity=Get-WindowsCatalogTitleIdentity -Text $text
+  $cumulative=([bool]$supportIdentity.Cumulative -or $text -match '(?i)\bcumulative\b')
   $supportUri=$null
   if(-not [uri]::TryCreate([string]$ReleaseRow.source_url,[UriKind]::Absolute,[ref]$supportUri) -or $supportUri.Scheme -ne 'https' -or $supportUri.Host -ne 'support.microsoft.com'){throw 'Microsoft Support source URL is not an exact trusted host'}
   $catalogRows=[Collections.Generic.List[object]]::new()
-  foreach($tr in [regex]::Matches($CatalogHtml,'(?is)<tr\b[^>]*>(?<row>.*?)</tr>')){
+  foreach($tr in [regex]::Matches($CatalogHtml,'(?is)<tr\b(?<attributes>[^>]*)>(?<row>.*?)</tr>')){
     $cells=@([regex]::Matches($tr.Groups['row'].Value,'(?is)<t[dh]\b[^>]*>(?<cell>.*?)</t[dh]>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['cell'].Value,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' ')).Replace([char]0xA0,' ').Trim()})
     if($cells.Count -eq 0){continue}
     $rowText=[regex]::Replace(($cells -join ' '),'\s+',' ').Trim()
@@ -1120,15 +1158,16 @@ function Get-WindowsSupportKbEvidence {
     $identifierOnlyRow=$false
     if($cells.Count -eq 1 -and $cells[0] -match '^\s*["'']?KB\d{6,8}["'']?\s*$'){$identifierOnlyRow=$true}
     if($identifierOnlyRow){continue}
-    $hasUpdateContext=($rowText -match '(?i)\b(?:Cumulative|Security|Quality|Preview|Out-of-band)\s+Update\b')
+    $rowIdentity=Get-WindowsCatalogTitleIdentity -Text $rowText
+    $hasUpdateContext=($rowIdentity.Cumulative -or $rowIdentity.Security -or $rowText -match '(?i)\b(?:Quality|Preview|Out-of-band)\s+Update\b')
     $hasProductContext=($rowText -match '(?i)\bMicrosoft Server operating system-21H2\b|\bWindows Server 20\d{2}\b')
     if(-not $hasUpdateContext -and -not $hasProductContext){throw 'Microsoft Update Catalog target KB row lacks update/product context'}
     if($cells.Count -lt 3){throw 'Microsoft Update Catalog target KB row has fewer than three cells'}
     $titleMatches=[Collections.Generic.List[object]]::new()
     for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){
-      $cellText=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim()
-      $isCumulativeTitle=($cellText -match '(?i)\bCumulative Update\b' -or $cellText -match '累積更新プログラム')
-      if($isCumulativeTitle -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}
+      $titleIdentity=Get-WindowsCatalogTitleIdentity -Text ([string]$cells[$cellIndex])
+      $cellText=[string]$titleIdentity.Normalized
+      if($titleIdentity.Cumulative -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText;Identity=$titleIdentity})|Out-Null}
     }
     if($titleMatches.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous cumulative title'}
     $title=[string]$titleMatches[0].Text
@@ -1142,15 +1181,16 @@ function Get-WindowsSupportKbEvidence {
     }
     if($productCells.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous product cell'}
     $products=[string]$productCells[0]
-    $architectureValues=[Collections.Generic.List[string]]::new();foreach($m in [regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')){$architectureValues.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null};foreach($m in [regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)\s+ベース\s+システム用')){$architectureValues.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null};$architectureMatches=@($architectureValues|Select-Object -Unique)
+    $architectureMatches=@($titleMatches[0].Identity.Architectures)
     if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'}
     $architecture=[string]$architectureMatches[0]
     $productMatch=($products -ceq 'Microsoft Server operating system-21H2')
-    $catalogCumulative=($title -match '(?i)\bCumulative Update\b' -or $title -match '累積更新プログラム')
+    $catalogCumulative=[bool]$titleMatches[0].Identity.Cumulative
+    $updateId=Get-WindowsCatalogUpdateIdentity -RowHtml ([string]$tr.Value) -ExpectedUpdateId $ExpectedUpdateId -Required:$RequireCatalogUpdateId
     if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'}
     if($architecture -cne 'x64'){throw 'Microsoft Update Catalog matching KB has unexpected architecture'}
     if(-not $catalogCumulative){throw 'Microsoft Update Catalog matching KB is not a cumulative update'}
-    $catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture=$architecture;cumulative='YES'})|Out-Null
+    $catalogRows.Add([pscustomobject]@{text=$title;product=$products;architecture=$architecture;cumulative='YES';security_classification=[bool]$rowIdentity.Security;update_id=$updateId})|Out-Null
   }
   if($catalogRows.Count -ne 1){throw 'Microsoft Update Catalog must contain exactly one matching KB/product/x64 cumulative row'}
   $catalogEvidence=$catalogRows[0]
@@ -1159,7 +1199,7 @@ function Get-WindowsSupportKbEvidence {
   $includes=@($includes|Select-Object -Unique)
   $hashInput=[Text.UTF8Encoding]::new($false).GetBytes(($SupportSha256+'|'+$CatalogSha256+'|'+$ReleaseHistorySha256))
   $combined=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($hashInput)).ToLowerInvariant()
-  return [pscustomobject]@{kb=$ExpectedKb;product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=[string]$ReleaseRow.build;cumulative=if($cumulative -and $catalogCumulative){'YES'}else{'UNKNOWN'};includes_kbs=$includes;source_sha256=$combined;source_url=$ReleaseRow.source_url;support_sha256=$SupportSha256;catalog_sha256=$CatalogSha256;release_history_sha256=$ReleaseHistorySha256;catalog_title=$catalogEvidence.text;catalog_product=$catalogEvidence.product;catalog_architecture=$catalogEvidence.architecture;result=if($cumulative -and $catalogCumulative){'PASS'}else{'UNKNOWN'}}
+  return [pscustomobject]@{kb=$ExpectedKb;product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=[string]$ReleaseRow.build;cumulative=if($cumulative -and $catalogCumulative){'YES'}else{'UNKNOWN'};includes_kbs=$includes;source_sha256=$combined;source_url=$ReleaseRow.source_url;support_sha256=$SupportSha256;catalog_sha256=$CatalogSha256;release_history_sha256=$ReleaseHistorySha256;catalog_title=$catalogEvidence.text;catalog_product=$catalogEvidence.product;catalog_architecture=$catalogEvidence.architecture;catalog_security_classification=$catalogEvidence.security_classification;catalog_update_id=$catalogEvidence.update_id;result=if($cumulative -and $catalogCumulative){'PASS'}else{'UNKNOWN'}}
 }
 
 function Get-DotNetCveReleaseNoteEvidence {
