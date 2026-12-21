@@ -28,7 +28,7 @@ function Resolve-ExpectedArtifactZip {
 }
 
 function Get-MsrcRecords {
-  param([Parameter(Mandatory=$true)][object]$Response,[Parameter(Mandatory=$true)][ValidateSet('2.0','3.0')][string]$ApiVersion)
+  param([Parameter(Mandatory=$true)][object]$Response,[Parameter(Mandatory=$true)][ValidateSet('2.0','3.0')][string]$ApiVersion,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow)
   $collection=$null;$shape=$null
   if($ApiVersion -eq '2.0'){
     $prop=@($Response.PSObject.Properties|Where-Object{$_.Name -ieq 'Value'})|Select-Object -First 1
@@ -49,14 +49,117 @@ function Get-MsrcRecords {
     $id=[string]$row.ID;$initial=[string]$row.InitialReleaseDate;$current=[string]$row.CurrentReleaseDate;$cvrf=[string]$row.CvrfUrl
     if([string]::IsNullOrWhiteSpace($id)){throw 'MSRC record ID missing'}
     if($seen.ContainsKey($id)){throw ('MSRC duplicate record ID '+$id)};$seen[$id]=$true
-    $parsed=[DateTimeOffset]::MinValue
-    if([string]::IsNullOrWhiteSpace($initial) -or -not [DateTimeOffset]::TryParse($initial,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$parsed)){throw ('MSRC InitialReleaseDate missing or invalid for '+$id)}
-    $parsed=[DateTimeOffset]::MinValue
-    if([string]::IsNullOrWhiteSpace($current) -or -not [DateTimeOffset]::TryParse($current,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$parsed)){throw ('MSRC CurrentReleaseDate missing or invalid for '+$id)}
+    if($row.InitialReleaseDate -isnot [string] -or $row.CurrentReleaseDate -isnot [string]){throw ('MSRC release dates must retain their original JSON string types for '+$id)}
+    $initialDate=[DateTimeOffset]::MinValue;$currentDate=[DateTimeOffset]::MinValue
+    $utcPattern='^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$'
+    if($initial -notmatch $utcPattern -or -not [DateTimeOffset]::TryParse($initial,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$initialDate) -or $initialDate.Offset -ne [TimeSpan]::Zero){throw ('MSRC InitialReleaseDate must be a valid UTC Z timestamp for '+$id)}
+    if($current -notmatch $utcPattern -or -not [DateTimeOffset]::TryParse($current,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$currentDate) -or $currentDate.Offset -ne [TimeSpan]::Zero){throw ('MSRC CurrentReleaseDate must be a valid UTC Z timestamp for '+$id)}
+    if($currentDate -lt $initialDate -and $current -cnotin @('1753-01-01T00:00:00Z','1601-01-01T00:00:00Z')){throw ('MSRC CurrentReleaseDate precedes InitialReleaseDate for '+$id)}
+    if($initialDate -gt $NowUtc.AddMinutes(5) -or $currentDate -gt $NowUtc.AddMinutes(5)){throw ('MSRC release date is in the future for '+$id)}
     $uri=$null
     if(-not [uri]::TryCreate($cvrf,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Host -ne 'api.msrc.microsoft.com'){throw ('MSRC CvrfUrl missing or untrusted for '+$id)}
   }
   return [pscustomobject]@{ApiVersion=$ApiVersion;Schema=$shape;Records=$rows}
+}
+
+function ConvertFrom-MsrcJsonResponse {
+  param([Parameter(Mandatory=$true)][string]$Json)
+  $convertCommand=Get-Command ConvertFrom-Json -ErrorAction Stop
+  if($convertCommand.Parameters.ContainsKey('DateKind')){
+    return [pscustomobject]@{Data=(ConvertFrom-Json -InputObject $Json -DateKind String -ErrorAction Stop);Mode='ConvertFrom-Json -DateKind String'}
+  }
+  $data=ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+  $document=[System.Text.Json.JsonDocument]::Parse($Json)
+  try{
+    $root=$document.RootElement;$rows=$null
+    if($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Array){$rows=$root}
+    elseif($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object){$rows=$root.GetProperty('value')}
+    if($null -eq $rows -or $rows.ValueKind -ne [System.Text.Json.JsonValueKind]::Array){throw 'MSRC raw JSON record array missing'}
+    $parsedRows=if($data -is [System.Array]){@($data)}else{@($data.value)}
+    if($parsedRows.Count -ne $rows.GetArrayLength()){throw 'MSRC raw JSON and parsed row counts differ'}
+    for($i=0;$i -lt $parsedRows.Count;$i++){
+      $rawRow=$rows[$i]
+      foreach($field in @('InitialReleaseDate','CurrentReleaseDate')){
+        $rawValue=$rawRow.GetProperty($field)
+        if($rawValue.ValueKind -eq [System.Text.Json.JsonValueKind]::String){$parsedRows[$i].$field=$rawValue.GetString()}
+        else{$parsedRows[$i].$field=[pscustomobject]@{JsonValueKind=[string]$rawValue.ValueKind}}
+      }
+    }
+    return [pscustomobject]@{Data=$data;Mode='System.Text.Json raw timestamp restoration'}
+  }finally{$document.Dispose()}
+}
+
+function Get-MsrcSnapshotFreshness {
+  param([string]$ResponseDateUtc,[string]$InitialReleaseDate,[string]$CurrentReleaseDate,[DateTimeOffset]$NowUtc=[DateTimeOffset]::UtcNow,[double]$MaximumAgeMinutes=1445.0)
+  $snapshot=Get-TextSnapshotFreshness -ResponseDateUtc $ResponseDateUtc -NowUtc $NowUtc -MaximumAgeMinutes $MaximumAgeMinutes
+  $initial=[DateTimeOffset]::MinValue;$current=[DateTimeOffset]::MinValue
+  $pattern='^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$'
+  if($InitialReleaseDate -notmatch $pattern -or -not [DateTimeOffset]::TryParse($InitialReleaseDate,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$initial) -or $CurrentReleaseDate -notmatch $pattern -or -not [DateTimeOffset]::TryParse($CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$current) -or $current -lt $initial -or $initial -gt $NowUtc.AddMinutes(5) -or $current -gt $NowUtc.AddMinutes(5)){
+    return [pscustomobject]@{Result='BLOCKED';SnapshotAgeMinutes=$snapshot.AgeMinutes;RevisionAgeMinutes=$null;Rationale='MSRC revision dates are missing, invalid, future, or inconsistent'}
+  }
+  if($snapshot.Result -ne 'PASS'){return [pscustomobject]@{Result='BLOCKED';SnapshotAgeMinutes=$snapshot.AgeMinutes;RevisionAgeMinutes=[Math]::Round(($NowUtc-$current).TotalMinutes,2);Rationale=$snapshot.Rationale}}
+  return [pscustomobject]@{Result='PASS';SnapshotAgeMinutes=$snapshot.AgeMinutes;RevisionAgeMinutes=[Math]::Round(($NowUtc-$current).TotalMinutes,2);Rationale='MSRC data retrieval is fresh; publication revision age is recorded separately'}
+}
+
+function Get-MsrcCurrentRelease {
+  param([Parameter(Mandatory=$true)][object[]]$Records,[Parameter(Mandatory=$true)][string]$CurrentMonth)
+  if($CurrentMonth -notmatch '^\d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$' -or $null -eq $Records -or @($Records).Count -eq 0){throw 'MSRC current release selection inputs are invalid'}
+  $current=@($Records|Where-Object{[string]$_.ID -ceq $CurrentMonth})
+  if($current.Count -ne 1){throw 'MSRC current-month release is missing or ambiguous'}
+  if([string]$current[0].CurrentReleaseDate -cin @('1753-01-01T00:00:00Z','1601-01-01T00:00:00Z')){throw 'MSRC selected current-month release has an uninitialized CurrentReleaseDate sentinel'}
+  $dated=@($Records|Where-Object{[string]$_.CurrentReleaseDate -cnotin @('1753-01-01T00:00:00Z','1601-01-01T00:00:00Z')}|ForEach-Object{[pscustomobject]@{ID=[string]$_.ID;Date=[DateTimeOffset]::Parse([string]$_.CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture)}})
+  if($dated.Count -eq 0){throw 'MSRC complete metadata set has no dated revisions'};$latestDate=($dated|Measure-Object -Property Date -Maximum).Maximum;$latest=@($dated|Where-Object{$_.Date -eq $latestDate})
+  if($latest.Count -ne 1 -or $latest[0].ID -cne $CurrentMonth){throw 'MSRC current-month release is not the unique latest published revision in the complete metadata set'}
+  return $current[0]
+}
+
+function Test-MsrcPaginationCompleteness {
+  param([object]$ExpectedCount,[int]$ActualCount,[int]$PageCount,[bool]$HasNextLink,[int]$MinimumRecordCount=221)
+  $expected=$null
+  if($null -ne $ExpectedCount -and -not [string]::IsNullOrWhiteSpace([string]$ExpectedCount)){$parsedCount=0;if(-not [int]::TryParse([string]$ExpectedCount,[ref]$parsedCount) -or $parsedCount -lt 1){return [pscustomobject]@{Result='BLOCKED';Rationale='MSRC pagination advertised total count is invalid'}};$expected=$parsedCount}
+  if($PageCount -lt 1 -or $ActualCount -lt 1){return [pscustomobject]@{Result='BLOCKED';Rationale='MSRC pagination returned no pages or records'}}
+  if($HasNextLink){return [pscustomobject]@{Result='BLOCKED';Rationale='MSRC pagination has an unconsumed next link'}}
+  if($ActualCount -lt $MinimumRecordCount){return [pscustomobject]@{Result='BLOCKED';Rationale='MSRC pagination record count is below the accepted complete-history baseline'}}
+  if($null -ne $expected -and $ActualCount -ne $expected){return [pscustomobject]@{Result='BLOCKED';Rationale='MSRC pagination record count does not match the advertised total'}}
+  $basis=if($null -ne $expected){'EXHAUSTED_NEXTLINK_AND_ADVERTISED_TOTAL'}else{'EXHAUSTED_NEXTLINK_WITH_MINIMUM_HISTORY_BASELINE'}
+  return [pscustomobject]@{Result='PASS';Rationale='MSRC pagination exhausted all next links and met all available count checks';CountBasis=$basis;ExpectedCount=$expected;ActualCount=$ActualCount;MinimumRecordCount=$MinimumRecordCount;PageCount=$PageCount}
+}
+
+function Test-MsrcMetadataStability {
+  param([Parameter(Mandatory=$true)][object[]]$BeforeRecords,[Parameter(Mandatory=$true)][object[]]$AfterRecords,[Parameter(Mandatory=$true)][string]$CurrentMonth)
+  try{
+    if(@($BeforeRecords).Count -ne @($AfterRecords).Count){throw 'MSRC record count changed during document retrieval'}
+    $beforeFingerprint=Get-MsrcMetadataFingerprint -Records $BeforeRecords
+    $afterFingerprint=Get-MsrcMetadataFingerprint -Records $AfterRecords
+    if($beforeFingerprint -cne $afterFingerprint){throw 'MSRC metadata changed during document retrieval'}
+    $beforeCurrent=Get-MsrcCurrentRelease -Records $BeforeRecords -CurrentMonth $CurrentMonth
+    $afterCurrent=Get-MsrcCurrentRelease -Records $AfterRecords -CurrentMonth $CurrentMonth
+    foreach($field in @('ID','InitialReleaseDate','CurrentReleaseDate','CvrfUrl')){if([string]$beforeCurrent.$field -cne [string]$afterCurrent.$field){throw ('MSRC current-release '+$field+' changed during document retrieval')}}
+    return [pscustomobject]@{Result='PASS';BeforeFingerprint=$beforeFingerprint;AfterFingerprint=$afterFingerprint;BeforeCount=@($BeforeRecords).Count;AfterCount=@($AfterRecords).Count;Rationale='complete metadata set and selected current release remained identical'}
+  }catch{
+    return [pscustomobject]@{Result='BLOCKED';BeforeFingerprint=$null;AfterFingerprint=$null;BeforeCount=@($BeforeRecords).Count;AfterCount=@($AfterRecords).Count;Rationale=$_.Exception.Message}
+  }
+}
+
+function Get-MsrcMetadataFingerprint {
+  param([Parameter(Mandatory=$true)][object[]]$Records)
+  if($null -eq $Records -or @($Records).Count -eq 0){throw 'MSRC metadata fingerprint input is empty'}
+  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$rows=[Collections.Generic.List[object]]::new();$sortedRecords=@($Records|Sort-Object { [string]$_.ID })
+  foreach($record in $sortedRecords){$id=[string]$record.ID;if(-not $id -or -not $seen.Add($id)){throw 'MSRC metadata fingerprint has missing or duplicate IDs'};$rows.Add([ordered]@{ID=$id;Alias=[string]$record.Alias;DocumentTitle=[string]$record.DocumentTitle;InitialReleaseDate=[string]$record.InitialReleaseDate;CurrentReleaseDate=[string]$record.CurrentReleaseDate;CvrfUrl=[string]$record.CvrfUrl})|Out-Null}
+  $json=ConvertTo-Json -InputObject @($rows.ToArray()) -Depth 5 -Compress
+  $bytes=[Text.UTF8Encoding]::new($false).GetBytes($json)
+  return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+function Get-MsrcCvrfMetadataAssessment {
+  param([Parameter(Mandatory=$true)][xml]$Document,[Parameter(Mandatory=$true)][object]$Update)
+  if($Document.DocumentElement.LocalName -cne 'cvrfdoc'){throw 'MSRC CVRF root element is not cvrfdoc'}
+  $ids=@($Document.SelectNodes("//*[local-name()='DocumentTracking']/*[local-name()='Identification']/*[local-name()='ID']"));$initial=@($Document.SelectNodes("//*[local-name()='InitialReleaseDate']"));$current=@($Document.SelectNodes("//*[local-name()='CurrentReleaseDate']"))
+  if($ids.Count -ne 1 -or [string]$ids[0].InnerText -cne [string]$Update.ID){throw 'MSRC CVRF document ID does not match current metadata'}
+  if($initial.Count -ne 1 -or $current.Count -ne 1){throw 'MSRC CVRF initial/current release date fields are missing or ambiguous'}
+  $initialText=([string]$initial[0].InnerText).Trim();$currentText=([string]$current[0].InnerText).Trim();$expectedInitial=([string]$Update.InitialReleaseDate).TrimEnd('Z');$expectedCurrent=([string]$Update.CurrentReleaseDate).TrimEnd('Z')
+  if($initialText -cne $expectedInitial -or $currentText -cne $expectedCurrent){throw 'MSRC CVRF release dates do not match the API metadata UTC instants'}
+  return [pscustomobject]@{Result='PASS';Id=[string]$ids[0].InnerText;InitialReleaseDate=$initialText;CurrentReleaseDate=$currentText;DateBinding='exact API UTC values match CVRF timestamp text'}
 }
 
 function Get-MsrcNextLink {
@@ -641,7 +744,8 @@ function Get-WindowsSupportKbEvidence {
     $titleMatches=[Collections.Generic.List[object]]::new()
     for($cellIndex=0;$cellIndex -lt $cells.Count;$cellIndex++){
       $cellText=[regex]::Replace([string]$cells[$cellIndex],'\s+',' ').Trim()
-      if($cellText -match '(?i)\bCumulative Update\b' -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}
+      $isCumulativeTitle=($cellText -match '(?i)\bCumulative Update\b' -or $cellText -match '累積更新プログラム')
+      if($isCumulativeTitle -and $cellText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){$titleMatches.Add([pscustomobject]@{Index=$cellIndex;Text=$cellText})|Out-Null}
     }
     if($titleMatches.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous cumulative title'}
     $title=[string]$titleMatches[0].Text
@@ -655,11 +759,11 @@ function Get-WindowsSupportKbEvidence {
     }
     if($productCells.Count -ne 1){throw 'Microsoft Update Catalog target KB row has missing or ambiguous product cell'}
     $products=[string]$productCells[0]
-    $architectureMatches=@([regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')|ForEach-Object{$_.Groups['architecture'].Value.ToLowerInvariant()}|Select-Object -Unique)
+    $architectureValues=[Collections.Generic.List[string]]::new();foreach($m in [regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)-based Systems?\b')){$architectureValues.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null};foreach($m in [regex]::Matches($title,'(?i)\b(?<architecture>x64|x86|arm64)\s+ベース\s+システム用')){$architectureValues.Add($m.Groups['architecture'].Value.ToLowerInvariant())|Out-Null};$architectureMatches=@($architectureValues|Select-Object -Unique)
     if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'}
     $architecture=[string]$architectureMatches[0]
     $productMatch=($products -ceq 'Microsoft Server operating system-21H2')
-    $catalogCumulative=($title -match '(?i)\bCumulative Update\b')
+    $catalogCumulative=($title -match '(?i)\bCumulative Update\b' -or $title -match '累積更新プログラム')
     if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'}
     if($architecture -cne 'x64'){throw 'Microsoft Update Catalog matching KB has unexpected architecture'}
     if(-not $catalogCumulative){throw 'Microsoft Update Catalog matching KB is not a cumulative update'}
