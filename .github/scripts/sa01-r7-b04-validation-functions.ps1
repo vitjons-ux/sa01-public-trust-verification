@@ -346,6 +346,128 @@ function Test-AdvisoryCoverageComplete {
   return $true
 }
 
+function Get-VerifiedSnapshotSourceDigest {
+  param(
+    [Parameter(Mandatory=$true)][object[]]$Records,
+    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ExpectedSource,
+    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$FilePath,
+    [Parameter(Mandatory=$true)][ValidateSet('sha256','stored_utf8_sha256')][string]$DigestProperty
+  )
+  $matches=@($Records|Where-Object{[string]$_.source -ceq $ExpectedSource})
+  if($matches.Count -ne 1){throw ('snapshot source record is not unique: '+$ExpectedSource)}
+  $record=$matches[0]
+  if([string]$record.result -cne 'PASS' -or [int]$record.http_status -ne 200){throw ('snapshot source record did not pass retrieval: '+$ExpectedSource)}
+  $property=$null
+  if($record -is [System.Collections.IDictionary]){
+    if(-not $record.Contains($DigestProperty)){throw ('snapshot digest field is absent: '+$DigestProperty)}
+    $property=$record[$DigestProperty]
+  }else{
+    $digestMember=$record.PSObject.Properties[$DigestProperty]
+    if($null -eq $digestMember){throw ('snapshot digest field is absent: '+$DigestProperty)}
+    $property=$digestMember.Value
+  }
+  $digest=[string]$property
+  if($digest -cnotmatch '^[a-f0-9]{64}$'){throw ('snapshot digest field is empty or invalid: '+$DigestProperty)}
+  $resolvedPath=[IO.Path]::GetFullPath($FilePath)
+  if(-not(Test-Path -LiteralPath $resolvedPath -PathType Leaf)){throw ('snapshot source file is absent: '+$ExpectedSource)}
+  $actual=(Get-FileHash -LiteralPath $resolvedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if($actual -cne $digest){throw ('snapshot source digest does not match saved file: '+$ExpectedSource)}
+  return $actual
+}
+
+function Invoke-Run18EvidenceReplay {
+  param(
+    [Parameter(Mandatory=$true)][string]$ArchivePath,
+    [Parameter(Mandatory=$true)][long]$ExpectedArchiveBytes,
+    [Parameter(Mandatory=$true)][string]$ExpectedArchiveSha256,
+    [Parameter(Mandatory=$true)][string]$Destination,
+    [long]$MaximumExpandedBytes=2500000000L
+  )
+  if($ExpectedArchiveSha256 -notmatch '^[a-f0-9]{64}$'){throw 'Run 18 expected archive digest is invalid'}
+  if(-not(Test-Path -LiteralPath $ArchivePath -PathType Leaf)){throw 'Run 18 artifact ZIP is missing'}
+  $archiveItem=Get-Item -LiteralPath $ArchivePath -Force
+  if(($archiveItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Run 18 artifact ZIP reparse point rejected'}
+  if([long]$archiveItem.Length -ne $ExpectedArchiveBytes){throw 'Run 18 artifact ZIP byte count mismatch'}
+  $archiveSha=(Get-FileHash -LiteralPath $archiveItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  if($archiveSha -cne $ExpectedArchiveSha256){throw 'Run 18 artifact ZIP SHA-256 mismatch'}
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip=[IO.Compression.ZipFile]::OpenRead($archiveItem.FullName)
+  try{
+    $manifestEntries=@($zip.Entries|Where-Object{$_.FullName -ceq 'evidence/SHA256SUMS'})
+    if($manifestEntries.Count -ne 1){throw 'Run 18 requires exactly one evidence/SHA256SUMS manifest'}
+    $manifestStream=$manifestEntries[0].Open()
+    try{$manifestSha=(Get-FileHash -InputStream $manifestStream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$manifestStream.Dispose()}
+    $manifest=Get-VerifiedArchiveManifest -Archive $zip -ExpectedSha256 $manifestSha -ManifestPath 'evidence/SHA256SUMS' -MaximumEntryBytes 1000000000L -MaximumTotalBytes $MaximumExpandedBytes
+    $required=@('evidence/v02-result.json','evidence/advisory-assessment.json','evidence/msrc-current-release.xml','evidence/dotnet-10-releases.json')
+    $selected=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($requiredPath in $required){$matches=@($zip.Entries|Where-Object{$_.FullName -ceq $requiredPath});if($matches.Count -ne 1){throw ('Run 18 required evidence file missing or ambiguous: '+$requiredPath)};$selected.Add($requiredPath,$matches[0])}
+    foreach($path in $selected.Keys){if([long]$selected[$path].Length -gt 1000000000L){throw ('Run 18 selected evidence entry size limit: '+$path)}}
+    $readEntryBytes={param([IO.Compression.ZipArchiveEntry]$Entry)$memory=[IO.MemoryStream]::new();$entryStream=$Entry.Open();try{$entryStream.CopyTo($memory);if([long]$memory.Length -ne [long]$Entry.Length){throw 'Run 18 ZIP entry length mismatch'};return ,$memory.ToArray()}finally{$entryStream.Dispose();$memory.Dispose()}}
+    $bytes=@{};foreach($path in $selected.Keys){$bytes[$path]=& $readEntryBytes $selected[$path]}
+    $utf8=[Text.UTF8Encoding]::new($false,$true)
+    $v02Text=$utf8.GetString([byte[]]$bytes['evidence/v02-result.json']);$assessmentText=$utf8.GetString([byte[]]$bytes['evidence/advisory-assessment.json'])
+    $v02=ConvertFrom-Json -InputObject $v02Text -AsHashtable -ErrorAction Stop;$assessmentRows=@(ConvertFrom-Json -InputObject $assessmentText -AsHashtable -ErrorAction Stop)
+    $rawV02=[System.Text.Json.JsonDocument]::Parse($v02Text)
+    try{$rawMsrc=$rawV02.RootElement.GetProperty('advisory').GetProperty('msrc');foreach($field in @('month','publication_date','update_date')){$rawValue=$rawMsrc.GetProperty($field);if($rawValue.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw ('Run 18 MSRC metadata field is not a raw JSON string: '+$field)};$v02.advisory.msrc[$field]=$rawValue.GetString()}}finally{$rawV02.Dispose()}
+    if($v02.task -cne 'SA01-R7-B04' -or $v02.stage -cne 'V-02' -or $null -eq $v02.advisory -or $null -eq $v02.advisory.sources){throw 'Run 18 v02-result schema or identity is invalid'}
+    $destinationFull=[IO.Path]::GetFullPath($Destination)
+    if(Test-Path -LiteralPath $destinationFull){throw 'Run 18 replay destination already exists'}
+    $parent=[IO.Path]::GetDirectoryName($destinationFull);if(-not(Test-Path -LiteralPath $parent -PathType Container)){throw 'Run 18 replay destination parent is missing'}
+    $parentItem=Get-Item -LiteralPath $parent -Force;if(($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Run 18 replay destination parent reparse point rejected'}
+    $evidenceDir=Join-Path $destinationFull 'evidence';New-Item -ItemType Directory -Path $evidenceDir -Force|Out-Null
+    foreach($path in $selected.Keys){$leaf=Split-Path -Leaf $path;$target=Join-Path $evidenceDir $leaf;[IO.File]::WriteAllBytes($target,[byte[]]$bytes[$path])}
+    $cvrfPath=Join-Path $evidenceDir 'msrc-current-release.xml';$dotnetPath=Join-Path $evidenceDir 'dotnet-10-releases.json'
+    $cvrfSha=Get-VerifiedSnapshotSourceDigest -Records @($v02.advisory.sources) -ExpectedSource 'Microsoft MSRC CVRF' -FilePath $cvrfPath -DigestProperty 'stored_utf8_sha256'
+    $dotnetSha=Get-VerifiedSnapshotSourceDigest -Records @($v02.advisory.sources) -ExpectedSource 'Microsoft .NET 10.0 release metadata' -FilePath $dotnetPath -DigestProperty 'sha256'
+    $aggregateBytes=[Text.UTF8Encoding]::new($false).GetBytes(($cvrfSha+'|'+$dotnetSha));$aggregateSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($aggregateBytes)).ToLowerInvariant()
+    [xml]$cvrfDoc=Get-Content -LiteralPath $cvrfPath -Raw
+    $msrc=$v02.advisory.msrc
+    $update=[pscustomobject]@{ID=[string]$msrc.month;InitialReleaseDate=[string]$msrc.publication_date;CurrentReleaseDate=[string]$msrc.update_date}
+    $cvrfBinding=Get-MsrcCvrfMetadataAssessment -Document $cvrfDoc -Update $update
+    if($cvrfBinding.Result -cne 'PASS'){throw 'Run 18 CVRF metadata binding failed'}
+    $cveSet=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($node in $cvrfDoc.SelectNodes("//*[local-name()='Vulnerability']/*[local-name()='CVE']")){$id=([string]$node.InnerText).Trim();if($id -match '^CVE-\d{4}-\d{4,}$'){$null=$cveSet.Add($id)}}
+    $mappingRows=@($v02.advisory.dotnet_cve_mappings);$mappedEvidence=[Collections.Generic.List[object]]::new();$mappingSources=@($v02.advisory.sources|Where-Object{[string]$_.source -ceq 'Microsoft .NET release notes'})
+    foreach($mapping in $mappingRows){
+      $id=[string]$mapping.cve_id;if($id -notmatch '^CVE-\d{4}-\d{4,}$' -or $mapping.result -notin @('MAPPED','UNKNOWN')){throw 'Run 18 .NET advisory mapping schema is invalid'}
+      if($mapping.result -ceq 'MAPPED'){
+        $matches=@($mappingSources|Where-Object{[string]$_.requested_uri -ceq [string]$mapping.source_url})
+        if($matches.Count -ne 1 -or [string]$matches[0].result -cne 'PASS' -or [string]$matches[0].stored_utf8_sha256 -cne [string]$mapping.source_sha256){throw ('Run 18 .NET mapping source record mismatch: '+$id)}
+        $notePath='evidence/'+[string]$matches[0].file;$noteEntries=@($zip.Entries|Where-Object{$_.FullName -ceq $notePath});if($noteEntries.Count -ne 1){throw ('Run 18 mapped release-note evidence missing or ambiguous: '+$id)}
+        $noteStream=$noteEntries[0].Open();try{$noteSha=(Get-FileHash -InputStream $noteStream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$noteStream.Dispose()};if($noteSha -cne [string]$mapping.source_sha256){throw ('Run 18 mapped release-note digest mismatch: '+$id)}
+        $mappedEvidence.Add([pscustomobject]@{cve_id=$id;source='Microsoft .NET release notes';source_sha256=[string]$mapping.source_sha256;source_url=[string]$mapping.source_url;scopes=@($mapping.scopes);sdk_fixed_version=[string]$mapping.fixed_sdk;runtime_fixed_version=[string]$mapping.fixed_runtime;nuget_fixed_version=[string]$mapping.fixed_nuget;release_version=[string]$mapping.release_version})|Out-Null
+      }
+    }
+    $dotnetMap=Get-DotNetCveReleaseMap -Evidence @($mappedEvidence.ToArray()) -SourceSha256 $aggregateSha
+    $productNodes=@($cvrfDoc.SelectNodes("//*[local-name()='FullProductName']"));$windowsProductName=if([string]$v02.os.caption -match '(?i)server core'){'Windows Server 2022 (Server Core installation)'}else{'Windows Server 2022'};$windowsProductIds=@($productNodes|Where-Object{$_.InnerText -ceq $windowsProductName}|ForEach-Object{$_.GetAttribute('ProductID')}|Where-Object{$_}|Select-Object -Unique);$dotnetProductIds=@($productNodes|Where-Object{$_.InnerText -ceq '.NET 10.0 installed on Windows'}|ForEach-Object{$_.GetAttribute('ProductID')}|Where-Object{$_}|Select-Object -Unique)
+    if($windowsProductIds.Count -eq 0 -or $dotnetProductIds.Count -eq 0){throw 'Run 18 exact Windows or .NET CVRF product mapping is absent'}
+    $sourceCvrfRows=@($assessmentRows|Where-Object{[string]$_.source -ceq 'Microsoft MSRC'});if($sourceCvrfRows.Count -eq 0){throw 'Run 18 Microsoft MSRC assessment rows are absent'};$windowsAge=[double]$sourceCvrfRows[0].source_age_minutes;$replayedWindows=Get-CvrfAdvisoryAssessment -Document $cvrfDoc -ComponentId ([string]$sourceCvrfRows[0].component_id) -ComponentVersion ([string]$sourceCvrfRows[0].version) -ProductIds $windowsProductIds -SourceSha256 $cvrfSha -SourceAgeMinutes $windowsAge -Source 'Microsoft MSRC'
+    $rowIdentity={param([object[]]$Rows) @($Rows|ForEach-Object{$fixes=@($_.required_fix_ids|ForEach-Object{[string]$_}|Sort-Object -Unique);([string]$_.component_id+'|'+[string]$_.version+'|'+[string]$_.advisory_id+'|'+[string]$_.affected_range+'|'+($fixes -join ','))}|Sort-Object)}
+    $storedWindowsIdentity=@(& $rowIdentity $sourceCvrfRows);$replayedWindowsIdentity=@(& $rowIdentity @($replayedWindows));if(($storedWindowsIdentity -join "`n") -cne ($replayedWindowsIdentity -join "`n")){throw 'Run 18 Windows CVRF product-to-advisory mapping replay mismatch'}
+    $sourceDotNetRows=@($assessmentRows|Where-Object{[string]$_.source -ceq 'Microsoft .NET'});$replayedDotNet=[Collections.Generic.List[object]]::new()
+    foreach($group in @($sourceDotNetRows|Group-Object{[string]$_.component_id+'|'+[string]$_.version})){$first=$group.Group[0];$kind='';if([string]$first.component_id -ceq 'Microsoft .NET SDK'){$kind='DotNetSdk'}elseif([string]$first.component_id -match '^Microsoft \.NET runtime (?<name>Microsoft\.[^ ]+) (?<version>\d+\.\d+\.\d+)$'){$kind='DotNetRuntime';if([string]$Matches.version -cne [string]$first.version){throw 'Run 18 runtime component ID and version do not match'}}else{throw ('Run 18 unsupported Microsoft .NET component: '+[string]$first.component_id)};$actual=Get-CvrfAdvisoryAssessment -Document $cvrfDoc -ComponentId ([string]$first.component_id) -ComponentVersion ([string]$first.version) -ProductIds $dotnetProductIds -SourceSha256 $aggregateSha -SourceAgeMinutes ([double]$first.source_age_minutes) -Source 'Microsoft .NET' -ComponentKind $kind -DotNetCveMap $dotnetMap;foreach($row in $actual){$replayedDotNet.Add($row)|Out-Null}}
+    $dotnetIdentity={param([object[]]$Rows) @($Rows|ForEach-Object{([string]$_.component_id+'|'+[string]$_.version+'|'+[string]$_.advisory_id+'|'+[string]$_.affected_range+'|'+[string]$_.fixed_version+'|'+[string]$_.status)}|Sort-Object)}
+    $storedDotNetIdentity=@(& $dotnetIdentity $sourceDotNetRows);$replayedDotNetIdentity=@(& $dotnetIdentity @($replayedDotNet.ToArray()));if(($storedDotNetIdentity -join "`n") -cne ($replayedDotNetIdentity -join "`n")){throw 'Run 18 .NET CVRF and published fixed-version mapping replay mismatch'}
+    $sourceRows=[Collections.Generic.List[object]]::new()
+    foreach($row in $assessmentRows){
+      if([string]$row.source -ceq 'Microsoft MSRC'){
+        if([string]$row.advisory_id -ne 'NONE_REPORTED' -and -not $cveSet.Contains([string]$row.advisory_id)){throw ('Run 18 MSRC assessment CVE is absent from bound CVRF: '+[string]$row.advisory_id)}
+        $row.source_sha256=$cvrfSha
+      }elseif([string]$row.source -ceq 'Microsoft .NET'){
+        if([string]$row.advisory_id -ne 'NONE_REPORTED' -and -not $dotnetMap.ContainsKey([string]$row.advisory_id)){throw ('Run 18 .NET assessment CVE has no authenticated replay mapping: '+[string]$row.advisory_id)}
+        $row.source_sha256=$aggregateSha
+      }elseif([string]$row.source -ceq 'NuGet official vulnerability feed'){
+        $nugetHash=[string]$v02.advisory.nuget_snapshot.combined_sha256;if($nugetHash -notmatch '^[a-f0-9]{64}$' -or [string]$row.source_sha256 -cne $nugetHash){throw 'Run 18 NuGet assessment source digest is not bound to the recorded complete snapshot'}
+      }
+      if([string]$row.status -notin @('FIXED','NOT_APPLICABLE_WITH_EVIDENCE','AFFECTED','UNKNOWN')){throw 'Run 18 assessment contains an unrecognized advisory status'}
+      $sourceRows.Add($row)|Out-Null
+    }
+    $expected=@($v02.advisory.components.expected|ForEach-Object{[string]$_}|Select-Object -Unique)
+    if($expected.Count -ne [int]$v02.advisory.component_coverage.expected_count -or $sourceRows.Count -ne [int]$v02.advisory.component_coverage.assessment_rows){throw 'Run 18 component coverage counts do not match stored assessment'}
+    $covered=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($row in $sourceRows){if([string]::IsNullOrWhiteSpace([string]$row.component_id) -or [string]::IsNullOrWhiteSpace([string]$row.version) -or [string]::IsNullOrWhiteSpace([string]$row.advisory_id) -or [string]::IsNullOrWhiteSpace([string]$row.affected_range)){throw 'Run 18 assessment row identity is incomplete'};$null=$covered.Add([string]$row.component_id)};foreach($component in $expected){if(-not $covered.Contains($component)){throw ('Run 18 expected component has no mapped assessment row: '+$component)}}
+    return [pscustomobject]@{Result='PASS';ArtifactBytes=[long]$archiveItem.Length;ArchiveSha256=$archiveSha;ManifestPath='evidence/SHA256SUMS';ManifestSha256=$manifest.Sha256;ManifestFilesVerified=$manifest.VerifiedFiles;ExpandedPayloadBytes=$manifest.ExpandedBytes;CvrfSha256=$cvrfSha;DotNetReleaseSha256=$dotnetSha;AggregateSourceSha256=$aggregateSha;CvrfBinding='PASS';CvrfMappedRows=$replayedWindows.Count;DotNetMappings=$mappedEvidence.Count;DotNetReplayRows=$replayedDotNet.Count;AssessmentRows=$sourceRows.Count;ExpectedComponents=$expected.Count;ComponentCoverage='PASS_MAPPING_COVERAGE';RecordedAdvisoryClearance=[string]$v02.advisory.clearance;Destination=$destinationFull}
+  }finally{$zip.Dispose()}
+}
 function Get-NuGetAdvisoryAssessment {
   param([object[]]$Components,[object]$VulnerabilityMap,[string]$SourceSha256,[double]$SourceAgeMinutes)
   $rows=[Collections.Generic.List[object]]::new()
