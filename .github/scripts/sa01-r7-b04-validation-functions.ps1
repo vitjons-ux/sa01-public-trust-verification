@@ -410,7 +410,6 @@ function Get-Run18DotNetMappingDisposition {
     if($mappingProperty.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Array){throw ('Run 18 $.advisory.dotnet_cve_mappings has invalid JSON type '+$mappingType)}
     $cveIds=[Collections.Generic.List[string]]::new();$seenCves=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$rowIndex=0
     foreach($row in $mappingProperty.Value.EnumerateArray()){
-      $rowIndex++
       if($row.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){throw ('Run 18 .NET mapping row '+$rowIndex+' is not a JSON object')}
       $cveProperty=Get-Run18JsonProperty -Object $row -Name 'cve_id' -Path ('$['+$rowIndex+']')
       $resultProperty=Get-Run18JsonProperty -Object $row -Name 'result' -Path ('$['+$rowIndex+']')
@@ -422,6 +421,7 @@ function Get-Run18DotNetMappingDisposition {
       if($mappingResult -cnotin @('MAPPED','UNKNOWN')){throw ('Run 18 .NET mapping row '+$rowIndex+' result enum is invalid')}
       if(-not $seenCves.Add($cveId)){throw ('Run 18 .NET mapping contains duplicate CVE row '+$rowIndex)}
       $cveIds.Add($cveId)|Out-Null
+      $rowIndex++
     }
     return [pscustomobject]@{Disposition='REPLAYABLE_RECORDS';JsonType='ARRAY';RowCount=$rowIndex;CveIds=@($cveIds.ToArray());Reason='Raw JSON mapping rows passed identity and enum validation'}
   }finally{$document.Dispose()}
@@ -442,6 +442,158 @@ function Test-Run18PriorV02Incomplete {
   return ([string]$RunStatus -ceq 'completed' -and [string]$RunConclusion -ceq 'failure' -and $summaryRun.Success -and $summaryRun.Groups['value'].Value -ceq '50754488913' -and $summaryCommit.Success -and $summaryCommit.Groups['value'].Value -ceq 'eae507a4c6b059b7aa05c9b33e40d7d79cd01b18' -and $summaryV02.Success -and $summaryV02.Groups['value'].Value -in @('BLOCKED_PENDING_EVIDENCE','BLOCKED_NO_RESULT') -and $summaryV03.Success -and $summaryV03.Groups['value'].Value -ceq 'NOT_RUN_FAIL_CLOSED' -and [string]$V02.task -ceq 'SA01-R7-B04' -and [string]$V02.stage -ceq 'V-02' -and [string]$V02.v03 -ceq 'NOT_RUN_FAIL_CLOSED' -and $blockersAreArray -and $blockerCount -gt 0)
 }
 
+function Write-Run18ReplayProgress {
+  param(
+    [Parameter(Mandatory=$true)][string]$Path,
+    [Parameter(Mandatory=$true)][System.Collections.IDictionary]$State
+  )
+  if([string]::IsNullOrWhiteSpace($Path)){return}
+  $full=[IO.Path]::GetFullPath($Path);$parent=[IO.Path]::GetDirectoryName($full)
+  if(-not(Test-Path -LiteralPath $parent -PathType Container)){throw 'Run 18 progress directory is absent'}
+  $parentItem=Get-Item -LiteralPath $parent -Force
+  if(($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)-ne 0){throw 'Run 18 progress directory reparse point rejected'}
+  [IO.File]::WriteAllText($full,($State|ConvertTo-Json -Depth 16),[Text.UTF8Encoding]::new($false))
+}
+function Get-Run18SafeJsonValue {
+  param([Parameter(Mandatory=$true)][System.Text.Json.JsonElement]$Value)
+  switch($Value.ValueKind){
+    String {$text=$Value.GetString()}
+    Null {$text='null'}
+    True {$text='true'}
+    False {$text='false'}
+    Number {$text=$Value.GetRawText()}
+    Object {$text='<object>'}
+    Array {$text='<array>'}
+    default {$text='<'+$Value.ValueKind.ToString().ToLowerInvariant()+'>'}
+  }
+  if($null -eq $text){return $null}
+  $text=[string]$text
+  if($text.Length -gt 256){return $text.Substring(0,256)}
+  return $text
+}
+function Get-Run18MappingFailureDiagnostic {
+  param(
+    [Parameter(Mandatory=$true)][AllowEmptyString()][string]$JsonText,
+    [Parameter(Mandatory=$true)][string]$Reason
+  )
+  $diagnostic=[ordered]@{phase='MAPPING_JSON';json_type='NOT_VERIFIED';index=$null;field='$.advisory.dotnet_cve_mappings';field_json_type='NOT_VERIFIED';value=$null;reason=$Reason}
+  $document=$null
+  try{
+    $document=[System.Text.Json.JsonDocument]::Parse($JsonText);$root=$document.RootElement;$diagnostic.json_type=$root.ValueKind.ToString().ToUpperInvariant()
+    if($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){$diagnostic.field='$';$diagnostic.field_json_type=$diagnostic.json_type;$diagnostic.value=Get-Run18SafeJsonValue -Value $root;return [pscustomobject]$diagnostic}
+    $advisoryProperties=[Collections.Generic.List[System.Text.Json.JsonProperty]]::new();foreach($property in $root.EnumerateObject()){if($property.Name -ieq 'advisory'){$advisoryProperties.Add($property)|Out-Null}}
+    if($advisoryProperties.Count -ne 1){$diagnostic.field='advisory';$diagnostic.field_json_type=if($advisoryProperties.Count -eq 0){'MISSING'}else{'DUPLICATE'};$diagnostic.value=$advisoryProperties.Count;return [pscustomobject]$diagnostic}
+    $advisory=$advisoryProperties[0].Value;if($advisory.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){$diagnostic.field='advisory';$diagnostic.field_json_type=$advisory.ValueKind.ToString().ToUpperInvariant();$diagnostic.value=Get-Run18SafeJsonValue -Value $advisory;return [pscustomobject]$diagnostic}
+    $mappingProperties=[Collections.Generic.List[System.Text.Json.JsonProperty]]::new();foreach($property in $advisory.EnumerateObject()){if($property.Name -ieq 'dotnet_cve_mappings'){$mappingProperties.Add($property)|Out-Null}}
+    if($mappingProperties.Count -ne 1){$diagnostic.field='$.advisory.dotnet_cve_mappings';$diagnostic.field_json_type=if($mappingProperties.Count -eq 0){'MISSING'}else{'DUPLICATE'};$diagnostic.value=$mappingProperties.Count;return [pscustomobject]$diagnostic}
+    $mapping=$mappingProperties[0].Value;$diagnostic.json_type=$mapping.ValueKind.ToString().ToUpperInvariant();$diagnostic.field_json_type=$diagnostic.json_type;$diagnostic.value=Get-Run18SafeJsonValue -Value $mapping
+    if($mapping.ValueKind -eq [System.Text.Json.JsonValueKind]::Array){
+      $rowMatch=[regex]::Match($Reason,'(?i)(?:mapping row|row)\s+(?<index>\d+)');if(-not $rowMatch.Success){$rowMatch=[regex]::Match($Reason,'\$\[(?<index>\d+)\]')}
+      if($rowMatch.Success){$rowIndex=[int]$rowMatch.Groups['index'].Value;if($rowIndex -ge 0 -and $rowIndex -lt $mapping.GetArrayLength()){$row=$mapping[$rowIndex];$diagnostic.index=$rowIndex;$diagnostic.json_type='ARRAY';$diagnostic.field='row';$diagnostic.field_json_type=$row.ValueKind.ToString().ToUpperInvariant();$diagnostic.value=Get-Run18SafeJsonValue -Value $row;$fieldMatch=[regex]::Match($Reason,'(?i)\b(cve_id|result)\b');if($fieldMatch.Success -and $row.ValueKind -eq [System.Text.Json.JsonValueKind]::Object){$fieldName=$fieldMatch.Groups[1].Value;$values=[Collections.Generic.List[System.Text.Json.JsonProperty]]::new();foreach($property in $row.EnumerateObject()){if($property.Name -ieq $fieldName){$values.Add($property)|Out-Null}};$diagnostic.field=$fieldName;if($values.Count -eq 0){$diagnostic.field_json_type='MISSING';$diagnostic.value=$null}elseif($values.Count -gt 1){$diagnostic.field_json_type='DUPLICATE';$diagnostic.value='<duplicate>'}else{$diagnostic.field_json_type=$values[0].Value.ValueKind.ToString().ToUpperInvariant();$diagnostic.value=Get-Run18SafeJsonValue -Value $values[0].Value}}}}
+    }
+  }catch{$diagnostic.json_type='INVALID_JSON';$diagnostic.field='$';$diagnostic.field_json_type='INVALID_JSON';$diagnostic.value=$null}
+  finally{if($null -ne $document){$document.Dispose()}}
+  return [pscustomobject]$diagnostic
+}
+function Get-Run18AssessmentDisposition {
+  param(
+    [Parameter(Mandatory=$true)][bool]$FilePresent,
+    [Parameter(Mandatory=$true)][AllowEmptyString()][string]$JsonText,
+    [Parameter(Mandatory=$true)][bool]$PriorV02IncompleteConfirmed
+  )
+  $base=[ordered]@{Result='BLOCKED';JsonType='NOT_PARSED';RowCount=0;ValidRowCount=0;NotProducedRowIndexes=@();Rows=@();Diagnostic=$null}
+  if(-not $FilePresent){
+    $base.JsonType='MISSING_FILE'
+    if($PriorV02IncompleteConfirmed){$base.Result='NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_INPUT';json_type='MISSING_FILE';index=$null;field='$';value=$null;reason='Prior V-02 interruption is confirmed and no assessment file was produced'}}
+    else{$base.Diagnostic=[ordered]@{phase='ASSESSMENT_INPUT';json_type='MISSING_FILE';index=$null;field='$';value=$null;reason='Assessment file is missing without confirmed prior V-02 interruption'}}
+    return [pscustomobject]$base
+  }
+  if($JsonText.Length -eq 0){
+    $base.JsonType='EMPTY_FILE'
+    if($PriorV02IncompleteConfirmed){$base.Result='NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_INPUT';json_type='EMPTY_FILE';index=$null;field='$';value='';reason='Prior V-02 interruption is confirmed; producer wrote an empty assessment file'}}
+    else{$base.Diagnostic=[ordered]@{phase='ASSESSMENT_INPUT';json_type='EMPTY_FILE';index=$null;field='$';value='';reason='Empty assessment file is not supported without confirmed prior V-02 interruption'}}
+    return [pscustomobject]$base
+  }
+  $document=$null
+  try{$document=[System.Text.Json.JsonDocument]::Parse($JsonText)}catch{
+    $base.JsonType='INVALID_JSON';$message=[string]$_.Exception.Message;if($message.Length -gt 256){$message=$message.Substring(0,256)}
+    $base.Diagnostic=[ordered]@{phase='ASSESSMENT_JSON_PARSE';json_type='INVALID_JSON';index=$null;field='$';value=$null;reason=$message}
+    return [pscustomobject]$base
+  }
+  try{
+    $root=$document.RootElement
+    $rowElements=[Collections.Generic.List[System.Text.Json.JsonElement]]::new()
+    if($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Null){
+      $base.JsonType='NULL'
+      if($PriorV02IncompleteConfirmed){$base.Result='NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROOT';json_type='NULL';index=$null;field='$';value='null';reason='Prior V-02 interruption is confirmed; assessment serialized as JSON null'}}
+      else{$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROOT';json_type='NULL';index=$null;field='$';value='null';reason='JSON null is not a completed assessment'}}
+      return [pscustomobject]$base
+    }elseif($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Array){
+      $base.JsonType='ARRAY';foreach($element in $root.EnumerateArray()){$rowElements.Add($element)|Out-Null}
+    }elseif($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object){
+      $base.JsonType='OBJECT';$rowElements.Add($root)|Out-Null
+    }else{
+      $base.JsonType=$root.ValueKind.ToString().ToUpperInvariant()
+      $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROOT';json_type=$base.JsonType;index=$null;field='$';value=(Get-Run18SafeJsonValue -Value $root);reason='Assessment root must be an object or array'}
+      return [pscustomobject]$base
+    }
+    $base.RowCount=$rowElements.Count
+    if($rowElements.Count -eq 0){
+      if($PriorV02IncompleteConfirmed){$base.Result='NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROWS';json_type=$base.JsonType;index=$null;field='$';value='[]';reason='Prior V-02 interruption is confirmed; assessment contains no rows'}}
+      else{$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROWS';json_type=$base.JsonType;index=$null;field='$';value='[]';reason='Assessment contains no rows without confirmed interruption'}}
+      return [pscustomobject]$base
+    }
+    $notProducedIndexes=[Collections.Generic.List[int]]::new()
+    for($i=0;$i -lt $rowElements.Count;$i++){
+      $row=$rowElements[$i]
+      if($row.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){
+        $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field='$';value=(Get-Run18SafeJsonValue -Value $row);reason='Assessment row is not a JSON object'}
+        return [pscustomobject]$base
+      }
+      $propertyNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach($property in $row.EnumerateObject()){
+        if(-not $propertyNames.Add($property.Name)){
+          $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field=[string]$property.Name;value=(Get-Run18SafeJsonValue -Value $property.Value);reason='Duplicate assessment JSON property'}
+          return [pscustomobject]$base
+        }
+      }
+      foreach($field in @('component_id','version','advisory_id','affected_range','status','source')){
+        $prop=Get-Run18JsonProperty -Object $row -Name $field -Path ('$['+$i+']')
+        if(-not $prop.Exists){
+          $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field=$field;field_json_type='MISSING';value=$null;reason='Required assessment field is absent'}
+          return [pscustomobject]$base
+        }
+        if($prop.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String){
+          $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field=$field;field_json_type=$prop.Value.ValueKind.ToString().ToUpperInvariant();value=(Get-Run18SafeJsonValue -Value $prop.Value);reason=('Required assessment field has JSON type '+$prop.Value.ValueKind.ToString().ToUpperInvariant())}
+          return [pscustomobject]$base
+        }
+        if([string]::IsNullOrWhiteSpace($prop.Value.GetString())){
+          $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field=$field;field_json_type='STRING';value=$prop.Value.GetString();reason='Required assessment field is empty'}
+          return [pscustomobject]$base
+        }
+      }
+      $statusProp=Get-Run18JsonProperty -Object $row -Name 'status' -Path ('$['+$i+']')
+      $statusValue=$statusProp.Value.GetString()
+      if($statusValue -ceq 'NOT_RUN' -and $PriorV02IncompleteConfirmed){$notProducedIndexes.Add($i)|Out-Null;continue}
+      if($statusValue -cnotin @('FIXED','NOT_APPLICABLE_WITH_EVIDENCE','AFFECTED','UNKNOWN')){
+        $base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$i;field='status';field_json_type='STRING';value=$statusValue;reason='Assessment status is outside the accepted result enum'}
+        return [pscustomobject]$base
+      }
+      $base.ValidRowCount++
+    }
+    $converted=ConvertFrom-Json -InputObject $JsonText -AsHashtable -ErrorAction Stop
+    $allRows=@($converted)
+    if($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Object){$allRows=@($converted)}
+    $validRows=[Collections.Generic.List[object]]::new()
+    for($i=0;$i -lt $allRows.Count;$i++){if($i -notin $notProducedIndexes){$validRows.Add($allRows[$i])|Out-Null}}
+    $base.Rows=@($validRows.ToArray());$base.NotProducedRowIndexes=@($notProducedIndexes.ToArray())
+    if($notProducedIndexes.Count -eq $rowElements.Count){$base.Result='NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$null;field='status';value='NOT_RUN';reason='All assessment rows record NOT_RUN and prior V-02 interruption is confirmed'}}
+    elseif($notProducedIndexes.Count -gt 0){$base.Result='PARTIAL_NOT_PRODUCED';$base.Diagnostic=[ordered]@{phase='ASSESSMENT_ROW_VALIDATE';json_type=$base.JsonType;index=$null;field='status';value='NOT_RUN';reason='Some rows record NOT_RUN under a confirmed incomplete prior V-02'}}
+    else{$base.Result='AVAILABLE_INCOMPLETE_RUN' ;if($base.JsonType -eq 'OBJECT'){$base.Result='AVAILABLE_SINGLE_OBJECT'}}
+    return [pscustomobject]$base
+  }finally{$document.Dispose()}
+}
+
 function Invoke-Run18EvidenceReplay {
   param(
     [Parameter(Mandatory=$true)][string]$ArchivePath,
@@ -450,8 +602,14 @@ function Invoke-Run18EvidenceReplay {
     [Parameter(Mandatory=$true)][string]$Destination,
     [string]$PriorRunStatus='UNKNOWN',
     [string]$PriorRunConclusion='UNKNOWN',
+    [string]$ProgressPath='',
     [long]$MaximumExpandedBytes=2500000000L
   )
+  $progress=[ordered]@{schema_version=1;run_id=50754488913;phase='INITIALIZE';result='IN_PROGRESS';archive_identity=[ordered]@{status='NOT_RUN';bytes=$null;sha256=$null};manifest=[ordered]@{status='NOT_RUN';path='evidence/SHA256SUMS';sha256=$null;files_verified=$null;expanded_payload_bytes=$null};prior_execution=[ordered]@{status='NOT_RUN'};mapping=[ordered]@{status='NOT_RUN';json_type='NOT_READ';row_count=$null;disposition='NOT_VERIFIED';diagnostic=$null};assessment=[ordered]@{status='NOT_RUN';json_type='NOT_READ';row_count=$null;disposition='NOT_VERIFIED';diagnostic=$null};source_digest_binding=[ordered]@{status='NOT_RUN';cvrf_sha256=$null;dotnet_releases_sha256=$null;aggregate_sha256=$null};cvrf_metadata_binding=[ordered]@{status='NOT_RUN'};failure=$null}
+  $zip=$null
+  if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+  try{
+  $progress.phase='ARCHIVE_IDENTITY';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
   if($ExpectedArchiveSha256 -notmatch '^[a-f0-9]{64}$'){throw 'Run 18 expected archive digest is invalid'}
   if(-not(Test-Path -LiteralPath $ArchivePath -PathType Leaf)){throw 'Run 18 artifact ZIP is missing'}
   $archiveItem=Get-Item -LiteralPath $ArchivePath -Force
@@ -459,6 +617,7 @@ function Invoke-Run18EvidenceReplay {
   if([long]$archiveItem.Length -ne $ExpectedArchiveBytes){throw 'Run 18 artifact ZIP byte count mismatch'}
   $archiveSha=(Get-FileHash -LiteralPath $archiveItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
   if($archiveSha -cne $ExpectedArchiveSha256){throw 'Run 18 artifact ZIP SHA-256 mismatch'}
+  $progress.archive_identity=[ordered]@{status='PASS';bytes=[long]$archiveItem.Length;sha256=$archiveSha};$progress.phase='MANIFEST';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zip=[IO.Compression.ZipFile]::OpenRead($archiveItem.FullName)
   try{
@@ -467,21 +626,32 @@ function Invoke-Run18EvidenceReplay {
     $manifestStream=$manifestEntries[0].Open()
     try{$manifestSha=(Get-FileHash -InputStream $manifestStream -Algorithm SHA256).Hash.ToLowerInvariant()}finally{$manifestStream.Dispose()}
     $manifest=Get-VerifiedArchiveManifest -Archive $zip -ExpectedSha256 $manifestSha -ManifestPath 'evidence/SHA256SUMS' -MaximumEntryBytes 1000000000L -MaximumTotalBytes $MaximumExpandedBytes
-    $required=@('evidence/v02-result.json','evidence/advisory-assessment.json','evidence/msrc-current-release.xml','evidence/dotnet-10-releases.json')
+    $progress.manifest=[ordered]@{status='PASS';path='evidence/SHA256SUMS';sha256=[string]$manifest.Sha256;files_verified=[int]$manifest.VerifiedFiles;expanded_payload_bytes=[long]$manifest.ExpandedBytes};$progress.phase='JSON_INPUTS';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+    $required=@('evidence/v02-result.json','evidence/msrc-current-release.xml','evidence/dotnet-10-releases.json')
     $selected=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach($requiredPath in $required){$matches=@($zip.Entries|Where-Object{$_.FullName -ceq $requiredPath});if($matches.Count -ne 1){throw ('Run 18 required evidence file missing or ambiguous: '+$requiredPath)};$selected.Add($requiredPath,$matches[0])}
+    $assessmentEntries=@($zip.Entries|Where-Object{$_.FullName -ceq 'evidence/advisory-assessment.json'});if($assessmentEntries.Count -gt 1){throw 'Run 18 advisory-assessment.json is ambiguous'};$assessmentPresent=($assessmentEntries.Count -eq 1);if($assessmentPresent){$selected.Add('evidence/advisory-assessment.json',$assessmentEntries[0])}
     $summaryEntries=@($zip.Entries|Where-Object{$_.FullName -ceq 'evidence/SUMMARY.md'});if($summaryEntries.Count -gt 1){throw 'Run 18 summary evidence is ambiguous'};if($summaryEntries.Count -eq 1){$selected.Add('evidence/SUMMARY.md',$summaryEntries[0])}
     foreach($path in $selected.Keys){if([long]$selected[$path].Length -gt 1000000000L){throw ('Run 18 selected evidence entry size limit: '+$path)}}
     $readEntryBytes={param([IO.Compression.ZipArchiveEntry]$Entry)$memory=[IO.MemoryStream]::new();$entryStream=$Entry.Open();try{$entryStream.CopyTo($memory);if([long]$memory.Length -ne [long]$Entry.Length){throw 'Run 18 ZIP entry length mismatch'};return ,$memory.ToArray()}finally{$entryStream.Dispose();$memory.Dispose()}}
     $bytes=@{};foreach($path in $selected.Keys){$bytes[$path]=& $readEntryBytes $selected[$path]}
     $utf8=[Text.UTF8Encoding]::new($false,$true)
-    $v02Text=$utf8.GetString([byte[]]$bytes['evidence/v02-result.json']);$assessmentText=$utf8.GetString([byte[]]$bytes['evidence/advisory-assessment.json'])
-    $v02=ConvertFrom-Json -InputObject $v02Text -AsHashtable -ErrorAction Stop;$assessmentRows=@(ConvertFrom-Json -InputObject $assessmentText -AsHashtable -ErrorAction Stop)
+    $v02Text=$utf8.GetString([byte[]]$bytes['evidence/v02-result.json']);$assessmentText='';if($assessmentPresent){$assessmentText=$utf8.GetString([byte[]]$bytes['evidence/advisory-assessment.json'])}
+    $v02=ConvertFrom-Json -InputObject $v02Text -AsHashtable -ErrorAction Stop
+    $progress.phase='V02_SCHEMA';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
     $priorSummary='';if($selected.ContainsKey('evidence/SUMMARY.md')){$priorSummary=$utf8.GetString([byte[]]$bytes['evidence/SUMMARY.md'])};$priorBlockerCount=@($v02.blockers).Count;$priorV02IncompleteConfirmed=Test-Run18PriorV02Incomplete -RunStatus $PriorRunStatus -RunConclusion $PriorRunConclusion -SummaryText $priorSummary -V02 $v02
+    $progress.prior_execution=[ordered]@{status=if($priorV02IncompleteConfirmed){'INCOMPLETE_CONFIRMED'}else{'NOT_CONFIRMED'};run_status=$PriorRunStatus;run_conclusion=$PriorRunConclusion;blocker_count=$priorBlockerCount};$progress.phase='MAPPING_JSON';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
     $rawV02=[System.Text.Json.JsonDocument]::Parse($v02Text)
     try{$rawMsrc=$rawV02.RootElement.GetProperty('advisory').GetProperty('msrc');foreach($field in @('month','publication_date','update_date')){$rawValue=$rawMsrc.GetProperty($field);if($rawValue.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw ('Run 18 MSRC metadata field is not a raw JSON string: '+$field)};$v02.advisory.msrc[$field]=$rawValue.GetString()}}finally{$rawV02.Dispose()}
     if($v02.task -cne 'SA01-R7-B04' -or $v02.stage -cne 'V-02' -or $null -eq $v02.advisory -or $null -eq $v02.advisory.sources){throw 'Run 18 v02-result schema or identity is invalid'}
-    $mappingDisposition=Get-Run18DotNetMappingDisposition -JsonText $v02Text -PriorV02IncompleteConfirmed $priorV02IncompleteConfirmed
+    try{$mappingDisposition=Get-Run18DotNetMappingDisposition -JsonText $v02Text -PriorV02IncompleteConfirmed $priorV02IncompleteConfirmed;$progress.mapping=[ordered]@{status='PASS';json_type=[string]$mappingDisposition.JsonType;row_count=[int]$mappingDisposition.RowCount;disposition=[string]$mappingDisposition.Disposition;reason=[string]$mappingDisposition.Reason;diagnostic=$null}}
+    catch{$mappingFailure=[string]$_.Exception.Message;$mappingDiagnostic=Get-Run18MappingFailureDiagnostic -JsonText $v02Text -Reason $mappingFailure;$progress.mapping=[ordered]@{status='BLOCKED';json_type=[string]$mappingDiagnostic.json_type;row_count=$null;disposition='BLOCKED';reason=$mappingFailure;diagnostic=$mappingDiagnostic}}
+    if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+    if($progress.mapping.status -eq 'BLOCKED'){throw ('Run 18 dotnet_cve_mappings diagnostic: '+$mappingFailure)}
+    $progress.phase='ASSESSMENT_JSON';$assessmentDisposition=Get-Run18AssessmentDisposition -FilePresent $assessmentPresent -JsonText $assessmentText -PriorV02IncompleteConfirmed $priorV02IncompleteConfirmed
+    $progress.assessment=[ordered]@{status=[string]$assessmentDisposition.Result;json_type=[string]$assessmentDisposition.JsonType;row_count=[int]$assessmentDisposition.RowCount;valid_row_count=[int]$assessmentDisposition.ValidRowCount;not_produced_row_indexes=@($assessmentDisposition.NotProducedRowIndexes);disposition=[string]$assessmentDisposition.Result;diagnostic=$assessmentDisposition.Diagnostic}
+    if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+    $assessmentRows=@($assessmentDisposition.Rows)
     $destinationFull=[IO.Path]::GetFullPath($Destination)
     if(Test-Path -LiteralPath $destinationFull){throw 'Run 18 replay destination already exists'}
     $parent=[IO.Path]::GetDirectoryName($destinationFull);if(-not(Test-Path -LiteralPath $parent -PathType Container)){throw 'Run 18 replay destination parent is missing'}
@@ -489,14 +659,18 @@ function Invoke-Run18EvidenceReplay {
     $evidenceDir=Join-Path $destinationFull 'evidence';New-Item -ItemType Directory -Path $evidenceDir -Force|Out-Null
     foreach($path in $selected.Keys){$leaf=Split-Path -Leaf $path;$target=Join-Path $evidenceDir $leaf;[IO.File]::WriteAllBytes($target,[byte[]]$bytes[$path])}
     $cvrfPath=Join-Path $evidenceDir 'msrc-current-release.xml';$dotnetPath=Join-Path $evidenceDir 'dotnet-10-releases.json'
+    $progress.phase='SOURCE_DIGEST_BINDING';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
     $cvrfSha=Get-VerifiedSnapshotSourceDigest -Records @($v02.advisory.sources) -ExpectedSource 'Microsoft MSRC CVRF' -FilePath $cvrfPath -DigestProperty 'stored_utf8_sha256'
     $dotnetSha=Get-VerifiedSnapshotSourceDigest -Records @($v02.advisory.sources) -ExpectedSource 'Microsoft .NET 10.0 release metadata' -FilePath $dotnetPath -DigestProperty 'sha256'
     $aggregateBytes=[Text.UTF8Encoding]::new($false).GetBytes(($cvrfSha+'|'+$dotnetSha));$aggregateSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($aggregateBytes)).ToLowerInvariant()
+    $progress.source_digest_binding=[ordered]@{status='PASS';cvrf_sha256=$cvrfSha;dotnet_releases_sha256=$dotnetSha;aggregate_sha256=$aggregateSha};$progress.phase='CVRF_METADATA_BINDING';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
     [xml]$cvrfDoc=Get-Content -LiteralPath $cvrfPath -Raw
     $msrc=$v02.advisory.msrc
     $update=[pscustomobject]@{ID=[string]$msrc.month;InitialReleaseDate=[string]$msrc.publication_date;CurrentReleaseDate=[string]$msrc.update_date}
     $cvrfBinding=Get-MsrcCvrfMetadataAssessment -Document $cvrfDoc -Update $update
-    if($cvrfBinding.Result -cne 'PASS'){throw 'Run 18 CVRF metadata binding failed'}
+    if($cvrfBinding.Result -cne 'PASS'){$progress.cvrf_metadata_binding=[ordered]@{status='BLOCKED';result=[string]$cvrfBinding.Result;reason=[string]$cvrfBinding.Rationale};if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress};throw 'Run 18 CVRF metadata binding failed'}
+    $progress.cvrf_metadata_binding=[ordered]@{status='PASS';result='PASS';document_id=[string]$cvrfBinding.Id;initial_release_date=[string]$cvrfBinding.InitialReleaseDate;current_release_date=[string]$cvrfBinding.CurrentReleaseDate};$progress.phase='ASSESSMENT_ROW_REPLAY';if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+    if([string]$assessmentDisposition.Result -like 'BLOCKED*'){throw 'Run 18 advisory-assessment.json is invalid; see persisted row diagnostic'}
     $cveSet=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($node in $cvrfDoc.SelectNodes("//*[local-name()='Vulnerability']/*[local-name()='CVE']")){$id=([string]$node.InnerText).Trim();if($id -match '^CVE-\d{4}-\d{4,}$'){$null=$cveSet.Add($id)}}
     $mappingRows=@();if($mappingDisposition.Disposition -eq 'REPLAYABLE_RECORDS'){$mappingRows=@($v02.advisory.dotnet_cve_mappings)};$mappedEvidence=[Collections.Generic.List[object]]::new();$mappingSources=@($v02.advisory.sources|Where-Object{[string]$_.source -ceq 'Microsoft .NET release notes'})
@@ -514,7 +688,7 @@ function Invoke-Run18EvidenceReplay {
     $productNodes=@($cvrfDoc.SelectNodes("//*[local-name()='FullProductName']"));$windowsProductName=if([string]$v02.os.caption -match '(?i)server core'){'Windows Server 2022 (Server Core installation)'}else{'Windows Server 2022'};$windowsProductIds=@($productNodes|Where-Object{$_.InnerText -ceq $windowsProductName}|ForEach-Object{$_.GetAttribute('ProductID')}|Where-Object{$_}|Select-Object -Unique);$dotnetProductIds=@($productNodes|Where-Object{$_.InnerText -ceq '.NET 10.0 installed on Windows'}|ForEach-Object{$_.GetAttribute('ProductID')}|Where-Object{$_}|Select-Object -Unique)
     if($windowsProductIds.Count -eq 0 -or $dotnetProductIds.Count -eq 0){throw 'Run 18 exact Windows or .NET CVRF product mapping is absent'}
     $sourceCvrfRows=@($assessmentRows|Where-Object{[string]$_.source -ceq 'Microsoft MSRC'});$replayedWindows=@()
-    if($sourceCvrfRows.Count -eq 0){if($mappingDisposition.Disposition -ne 'NOT_PRODUCED'){throw 'Run 18 Microsoft MSRC assessment rows are absent'}}else{
+    if($sourceCvrfRows.Count -eq 0){if($mappingDisposition.Disposition -ne 'NOT_PRODUCED' -and $assessmentDisposition.Result -notin @('NOT_PRODUCED','PARTIAL_NOT_PRODUCED')){throw 'Run 18 Microsoft MSRC assessment rows are absent'}}else{
       $windowsAge=[double]$sourceCvrfRows[0].source_age_minutes;$replayedWindows=Get-CvrfAdvisoryAssessment -Document $cvrfDoc -ComponentId ([string]$sourceCvrfRows[0].component_id) -ComponentVersion ([string]$sourceCvrfRows[0].version) -ProductIds $windowsProductIds -SourceSha256 $cvrfSha -SourceAgeMinutes $windowsAge -Source 'Microsoft MSRC'
       $rowIdentity={param([object[]]$Rows) @($Rows|ForEach-Object{$fixes=@($_.required_fix_ids|ForEach-Object{[string]$_}|Sort-Object -Unique);([string]$_.component_id+'|'+[string]$_.version+'|'+[string]$_.advisory_id+'|'+[string]$_.affected_range+'|'+($fixes -join ','))}|Sort-Object)}
       $storedWindowsIdentity=@(& $rowIdentity $sourceCvrfRows);$replayedWindowsIdentity=@(& $rowIdentity @($replayedWindows));if(($storedWindowsIdentity -join "`n") -cne ($replayedWindowsIdentity -join "`n")){throw 'Run 18 Windows CVRF product-to-advisory mapping replay mismatch'}
@@ -527,6 +701,7 @@ function Invoke-Run18EvidenceReplay {
     }
     $sourceRows=[Collections.Generic.List[object]]::new()
     foreach($row in $assessmentRows){
+      if([string]$row.status -ceq 'NOT_RUN' -and $priorV02IncompleteConfirmed){continue}
       if([string]$row.source -ceq 'Microsoft MSRC'){
         if([string]$row.advisory_id -ne 'NONE_REPORTED' -and -not $cveSet.Contains([string]$row.advisory_id)){throw ('Run 18 MSRC assessment CVE is absent from bound CVRF: '+[string]$row.advisory_id)}
         $row.source_sha256=$cvrfSha
@@ -541,12 +716,18 @@ function Invoke-Run18EvidenceReplay {
     }
     $expected=@();if($null -ne $v02.advisory.components -and $null -ne $v02.advisory.components.expected){$expected=@($v02.advisory.components.expected|ForEach-Object{[string]$_}|Select-Object -Unique)}
     $replayResult='PASS';$historicalCoverage='PASS_MAPPING_COVERAGE'
-    if($mappingDisposition.Disposition -eq 'NOT_PRODUCED'){$replayResult='PASS_WITH_LIMITATIONS';$historicalCoverage='NOT_ASSESSED_HISTORICAL_MAPPING_NOT_PRODUCED'}else{
+    if($priorV02IncompleteConfirmed -or $mappingDisposition.Disposition -eq 'NOT_PRODUCED' -or $assessmentDisposition.Result -in @('NOT_PRODUCED','PARTIAL_NOT_PRODUCED')){$replayResult='PASS_WITH_LIMITATIONS';$historicalCoverage='NOT_ASSESSED_INCOMPLETE_HISTORICAL_V02'}else{
       if($expected.Count -ne [int]$v02.advisory.component_coverage.expected_count -or $sourceRows.Count -ne [int]$v02.advisory.component_coverage.assessment_rows){throw 'Run 18 component coverage counts do not match stored assessment'}
       $covered=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($row in $sourceRows){if([string]::IsNullOrWhiteSpace([string]$row.component_id) -or [string]::IsNullOrWhiteSpace([string]$row.version) -or [string]::IsNullOrWhiteSpace([string]$row.advisory_id) -or [string]::IsNullOrWhiteSpace([string]$row.affected_range)){throw 'Run 18 assessment row identity is incomplete'};$null=$covered.Add([string]$row.component_id)};foreach($component in $expected){if(-not $covered.Contains($component)){throw ('Run 18 expected component has no mapped assessment row: '+$component)}}
     }
-    return [pscustomobject]@{Result=$replayResult;ArtifactBytes=[long]$archiveItem.Length;ArchiveSha256=$archiveSha;ManifestPath='evidence/SHA256SUMS';ManifestSha256=$manifest.Sha256;ManifestFilesVerified=$manifest.VerifiedFiles;ExpandedPayloadBytes=$manifest.ExpandedBytes;CvrfSha256=$cvrfSha;DotNetReleaseSha256=$dotnetSha;AggregateSourceSha256=$aggregateSha;CvrfBinding='PASS';CvrfMappedRows=$replayedWindows.Count;DotNetMappingDisposition=[string]$mappingDisposition.Disposition;DotNetMappingJsonType=[string]$mappingDisposition.JsonType;DotNetMappingRowCount=[int]$mappingDisposition.RowCount;DotNetMappingReason=[string]$mappingDisposition.Reason;DotNetMappings=$mappedEvidence.Count;DotNetReplayRows=$replayedDotNet.Count;AssessmentRows=$sourceRows.Count;ExpectedComponents=$expected.Count;ComponentCoverage=$historicalCoverage;PriorV02IncompleteConfirmed=$priorV02IncompleteConfirmed;PriorV02BlockerCount=$priorBlockerCount;RecordedAdvisoryClearance=[string]$v02.advisory.clearance;Destination=$destinationFull}
-  }finally{$zip.Dispose()}
+    $progress.result=$replayResult;$progress.phase='COMPLETE';$progress.assessment_disposition=[string]$assessmentDisposition.Result;$progress.mapping_disposition=[string]$mappingDisposition.Disposition;if($ProgressPath){Write-Run18ReplayProgress -Path $ProgressPath -State $progress}
+    return [pscustomobject]@{Result=$replayResult;ArtifactBytes=[long]$archiveItem.Length;ArchiveSha256=$archiveSha;ManifestPath='evidence/SHA256SUMS';ManifestSha256=$manifest.Sha256;ManifestFilesVerified=$manifest.VerifiedFiles;ExpandedPayloadBytes=$manifest.ExpandedBytes;CvrfSha256=$cvrfSha;DotNetReleaseSha256=$dotnetSha;AggregateSourceSha256=$aggregateSha;CvrfBinding='PASS';CvrfMappedRows=$replayedWindows.Count;DotNetMappingDisposition=[string]$mappingDisposition.Disposition;DotNetMappingJsonType=[string]$mappingDisposition.JsonType;DotNetMappingRowCount=[int]$mappingDisposition.RowCount;DotNetMappingReason=[string]$mappingDisposition.Reason;DotNetMappingDiagnostic=$mappingDisposition.Diagnostic;DotNetMappings=$mappedEvidence.Count;DotNetReplayRows=$replayedDotNet.Count;AssessmentRows=$sourceRows.Count;ExpectedComponents=$expected.Count;ComponentCoverage=$historicalCoverage;PriorV02IncompleteConfirmed=$priorV02IncompleteConfirmed;PriorV02BlockerCount=$priorBlockerCount;AssessmentDisposition=[string]$assessmentDisposition.Result;AssessmentJsonType=[string]$assessmentDisposition.JsonType;AssessmentRowCount=[int]$assessmentDisposition.RowCount;AssessmentDiagnostic=$assessmentDisposition.Diagnostic;RecordedAdvisoryClearance=[string]$v02.advisory.clearance;Destination=$destinationFull}
+  }finally{if($null -ne $zip){$zip.Dispose()}}
+  }catch{
+    $progress.result='BLOCKED';$progress.failure=[ordered]@{phase=[string]$progress.phase;exception_type=$_.Exception.GetType().Name;reason=[string]$_.Exception.Message}
+    if($ProgressPath){try{Write-Run18ReplayProgress -Path $ProgressPath -State $progress}catch{}}
+    throw
+  }
 }
 function Get-NuGetAdvisoryAssessment {
   param([object[]]$Components,[object]$VulnerabilityMap,[string]$SourceSha256,[double]$SourceAgeMinutes)
