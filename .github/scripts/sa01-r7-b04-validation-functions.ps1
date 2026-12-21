@@ -419,6 +419,36 @@ function Get-DotNetFixedVersionForCve {
   if(-not $field -or -not $m.$field){return [pscustomobject]@{Known=$false;InScope=$true;FixedVersion=$null;Rationale='per-CVE component fixed release missing'}}
   return [pscustomobject]@{Known=$true;InScope=$true;FixedVersion=[string]$m.$field;Rationale=('official CVE mapping fixed '+$ComponentKind+' at '+$m.$field)}
 }
+function ConvertFrom-GitHubDotNetAdvisoryJson {
+  param([Parameter(Mandatory=$true)][string]$Json,[string]$ExpectedCveId,[int]$ExpectedIssueNumber=0,[string]$SourceUrl)
+  $parsed=$null;$createdRaw=$null;$updatedRaw=$null;$mode='System.Text.Json raw timestamp validation'
+  try{
+    $document=[System.Text.Json.JsonDocument]::Parse($Json)
+    try{
+      $root=$document.RootElement;if($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){throw 'GitHub advisory JSON root is not an object'}
+      $createdElement=[System.Text.Json.JsonElement]::new();$updatedElement=[System.Text.Json.JsonElement]::new()
+      if(-not $root.TryGetProperty('created_at',[ref]$createdElement) -or $createdElement.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw 'created_at is missing or is not a JSON string'}
+      if(-not $root.TryGetProperty('updated_at',[ref]$updatedElement) -or $updatedElement.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw 'updated_at is missing or is not a JSON string'}
+      $createdRaw=$createdElement.GetString();$updatedRaw=$updatedElement.GetString()
+    }finally{$document.Dispose()}
+    $convertCommand=Get-Command ConvertFrom-Json -ErrorAction Stop
+    if($convertCommand.Parameters.ContainsKey('DateKind')){$parsed=ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -ErrorAction Stop;$mode='ConvertFrom-Json -DateKind String'}
+    else{$parsed=ConvertFrom-Json -InputObject $Json -AsHashtable -ErrorAction Stop;if($parsed -is [Collections.IDictionary]){$parsed['created_at']=$createdRaw;$parsed['updated_at']=$updatedRaw}else{throw 'JSON parser did not return an object'};$mode='System.Text.Json raw timestamp fallback'}
+  }catch{return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale=('GitHub advisory JSON parse/type failure: '+$_.Exception.Message)}}
+  $createdUtc=[DateTimeOffset]::MinValue;$updatedUtc=[DateTimeOffset]::MinValue;$styles=[Globalization.DateTimeStyles]::RoundtripKind
+  $createdValid=($createdRaw -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$') -and [DateTimeOffset]::TryParse($createdRaw,[Globalization.CultureInfo]::InvariantCulture,$styles,[ref]$createdUtc) -and $createdUtc.Offset -eq [TimeSpan]::Zero
+  $updatedValid=($updatedRaw -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$') -and [DateTimeOffset]::TryParse($updatedRaw,[Globalization.CultureInfo]::InvariantCulture,$styles,[ref]$updatedUtc) -and $updatedUtc.Offset -eq [TimeSpan]::Zero
+  if(-not $createdValid -or -not $updatedValid){return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='created_at or updated_at is not a valid UTC ISO-8601 timestamp ending in Z'}}
+  if($updatedUtc -lt $createdUtc){return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='updated_at precedes created_at'}}
+  $issueNumber=0;if($parsed.number -is [int] -or $parsed.number -is [long]){$issueNumber=[int]$parsed.number}else{return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory issue number is not an integer'}}
+  $sourceIssueNumber=0;if($SourceUrl -match '^https://api\.github\.com/repos/dotnet/announcements/issues/(?<n>\d+)$'){$sourceIssueNumber=[int]$Matches.n}else{return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory source URL is outside the exact official repository issue path'}}
+  if($issueNumber -le 0 -or ($ExpectedIssueNumber -gt 0 -and $issueNumber -ne $ExpectedIssueNumber) -or $sourceIssueNumber -ne $issueNumber -or [string]$parsed.repository_url -cne 'https://api.github.com/repos/dotnet/announcements' -or [string]$parsed.html_url -cne ('https://github.com/dotnet/announcements/issues/'+$issueNumber)){return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory repository, issue, or source identity mismatch'}}
+  if($ExpectedCveId){if([string]$ExpectedCveId -notmatch '^CVE-\d{4}-\d{4,}$' -or [string]$parsed.title -notmatch ('(?i)(?<![A-Z0-9])'+[regex]::Escape($ExpectedCveId)+'(?!\d)')){return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory CVE identity mismatch'}}}
+  elseif([string]$parsed.title -notmatch '(?i)CVE-\d{4}-\d{4,}') {return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory title has no CVE identity'}}
+  if([string]$parsed.body -notmatch '(?im)^##\s+(?:<a\b[^>]*>\s*</a>\s*)?Affected Packages\s*$'){return [pscustomobject]@{Result='BLOCKED_SCHEMA';Data=$null;ParserMode=$mode;Rationale='GitHub advisory Affected Packages section is missing'}}
+  $parsed['created_at']=$createdRaw;$parsed['updated_at']=$updatedRaw
+  return [pscustomobject]@{Result='PASS';Data=$parsed;ParserMode=$mode;CreatedUtc=$createdRaw;UpdatedUtc=$updatedRaw;IssueNumber=$issueNumber;CveId=if($ExpectedCveId){$ExpectedCveId}else{([regex]::Match([string]$parsed.title,'(?i)CVE-\d{4}-\d{4,}')).Value};Rationale='GitHub advisory schema, identity, UTC timestamp types, chronology, and affected-package section validated from raw JSON'}
+}
 function ConvertFrom-DotNetAnnouncementAdvisory {
   param([Parameter(Mandatory=$true)][object]$Issue,[Parameter(Mandatory=$true)][string]$CveId,[Parameter(Mandatory=$true)][string]$SourceUrl,[Parameter(Mandatory=$true)][string]$SourceSha256)
   if($CveId -notmatch '^CVE-\d{4}-\d{4,}$' -or $SourceSha256 -notmatch '^[a-f0-9]{64}$' -or $SourceUrl -notmatch '^https://api\.github\.com/repos/dotnet/announcements/issues/\d+$'){return [pscustomobject]@{Result='UNKNOWN';CveId=$CveId;Rationale='official .NET advisory source identity or digest invalid'}}
