@@ -290,6 +290,84 @@ function Expand-VerifiedArchive {
   return [pscustomobject]@{ArchivePath=$archiveItem.FullName;ArchiveSha256=$archiveHash;ArchiveBytes=$archiveItem.Length;ManifestPath=$manifest.Name;ManifestSha256=$manifest.Sha256;ManifestPathBase=$manifest.PathBase;PayloadFiles=$manifest.PayloadFiles;VerifiedFiles=$manifest.VerifiedFiles;EntryCount=$entryCount;ExpandedBytes=$manifest.ExpandedBytes;Destination=$destinationFull;Result='PASS'}
 }
 
+function Invoke-Run22V03EvidenceReplay {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory=$true)][string]$ArchivePath,
+    [Parameter(Mandatory=$true)][string]$Destination,
+    [Parameter(Mandatory=$true)][string]$ClassifierPath,
+    [Parameter(Mandatory=$true)][string]$ClassifierFixtureScriptPath
+  )
+  $state=[ordered]@{
+    run_id=50822168322;job_id=156847246288;artifact_id=17445079830
+    expected_archive_bytes=2456201;expected_archive_sha256='c1fbf071e65a846fa27d8044874ea53755aa185f00dbd8d47dc911e8d2bf997e'
+    result='BLOCKED_PENDING_EVIDENCE';archive_bytes=$null;archive_sha256='NOT_VERIFIED'
+    manifest=[ordered]@{path='NOT_VERIFIED';sha256='NOT_VERIFIED';path_base='NOT_VERIFIED';files_verified=0;expanded_bytes=$null}
+    stdout_bytes=$null;stdout_sha256='NOT_VERIFIED';stderr_bytes=$null;stderr_sha256='NOT_VERIFIED'
+    v03_result_sha256='NOT_VERIFIED';stored_v03_result='NOT_VERIFIED';stored_v03_explicit_success=$null
+    sdk_selection_sha256='NOT_VERIFIED';selected_sdk='NOT_VERIFIED';nuget_verifier_version='NOT_VERIFIED'
+    classifier_result='NOT_RUN';controls=$null;classifier_blockers=@();tests='NOT_RUN'
+    failure_phase='ARCHIVE_VERIFY';failure_category=$null;failure_message=$null
+  }
+  $ready=$false
+  try{
+    $expanded=Expand-VerifiedArchive -ArchivePath $ArchivePath -ExpectedArchiveSha256 $state.expected_archive_sha256 -ManifestPath 'evidence/SHA256SUMS' -ExpectedManifestSha256 '0c8e1ad1e59d53743f390f55e3973a20c1385e2eac01a1fc6468590222bfcc32' -Destination $Destination -MaximumArchiveBytes 2456201L -MaximumEntryBytes 40029681L -MaximumTotalBytes 48541514L
+    $state.archive_bytes=[long]$expanded.ArchiveBytes
+    $state.archive_sha256=[string]$expanded.ArchiveSha256
+    $state.manifest=[ordered]@{path=[string]$expanded.ManifestPath;sha256=[string]$expanded.ManifestSha256;path_base=[string]$expanded.ManifestPathBase;files_verified=[int]$expanded.VerifiedFiles;expanded_bytes=[long]$expanded.ExpandedBytes}
+    if([long]$expanded.ArchiveBytes -ne 2456201 -or [string]$expanded.ArchiveSha256 -cne [string]$state.expected_archive_sha256 -or [string]$expanded.ManifestPath -cne 'evidence/SHA256SUMS' -or [string]$expanded.ManifestPathBase -cne 'archive-root' -or [string]$expanded.ManifestSha256 -cne '0c8e1ad1e59d53743f390f55e3973a20c1385e2eac01a1fc6468590222bfcc32' -or [int]$expanded.VerifiedFiles -ne 52 -or [long]$expanded.ExpandedBytes -ne 48541514 -or [string]$expanded.Result -cne 'PASS'){throw 'Run 22 archive identity, root-based manifest, verified file count, expanded bytes, or safe extraction result mismatch'}
+    $state.failure_phase='RUN22_REQUIRED_EVIDENCE'
+    $evidenceDir=Join-Path $Destination 'evidence'
+    $paths=[ordered]@{
+      v02=(Join-Path $evidenceDir 'v02-result.json')
+      v03=(Join-Path $evidenceDir 'v03-result.json')
+      stdout=(Join-Path $evidenceDir 'v03-stdout.txt')
+      stderr=(Join-Path $evidenceDir 'v03-stderr.txt')
+      sdk=(Join-Path $evidenceDir 'v03-sdk-selection.txt')
+    }
+    foreach($entry in $paths.GetEnumerator()){
+      if(-not(Test-Path -LiteralPath $entry.Value -PathType Leaf)){throw ('Run 22 required evidence file is missing: '+$entry.Key)}
+      $item=Get-Item -LiteralPath $entry.Value -Force
+      if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw ('Run 22 evidence file is a reparse point: '+$entry.Key)}
+    }
+    $stdoutItem=Get-Item -LiteralPath $paths.stdout;$stderrItem=Get-Item -LiteralPath $paths.stderr
+    $state.stdout_bytes=[long]$stdoutItem.Length;$state.stdout_sha256=(Get-FileHash -LiteralPath $paths.stdout -Algorithm SHA256).Hash.ToLowerInvariant()
+    $state.stderr_bytes=[long]$stderrItem.Length;$state.stderr_sha256=(Get-FileHash -LiteralPath $paths.stderr -Algorithm SHA256).Hash.ToLowerInvariant()
+    if([long]$stdoutItem.Length -ne 8731 -or [string]$state.stdout_sha256 -cne '88f44783e960d0de01c3173f332706cbd7fcb6fbe635e5d625ec10af57ed7a22' -or [long]$stderrItem.Length -ne 0 -or [string]$state.stderr_sha256 -cne 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'){throw 'Run 22 stdout/stderr bytes or SHA-256 mismatch'}
+    $state.v03_result_sha256=(Get-FileHash -LiteralPath $paths.v03 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $v03=Get-Content -LiteralPath $paths.v03 -Raw|ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $state.stored_v03_result=[string]$v03.result
+    $state.stored_v03_explicit_success=[bool]$v03.explicit_success
+    if([string]$v03.command -cne 'dotnet nuget verify <NUPKG> --all --verbosity diagnostic --configfile <isolated config>' -or [string]$v03.selected_sdk -cne '10.0.405' -or [string]$v03.revocation_mode -cne 'online' -or [int]$v03.exit_code -ne 0 -or [string]$v03.stdout_sha256 -cne [string]$state.stdout_sha256 -or [string]$v03.stderr_sha256 -cne [string]$state.stderr_sha256){throw 'Run 22 v03-result.json does not bind to the pinned command, SDK, online mode, exit code, and actual stdout/stderr'}
+    $selectionLines=@([IO.File]::ReadAllLines($paths.sdk)|Where-Object{-not [string]::IsNullOrWhiteSpace($_)})
+    if($selectionLines.Count -ne 3){throw 'Run 22 SDK selection file is missing or ambiguous'}
+    $globalSelection=[regex]::Match([string]$selectionLines[2],'^global_json_sha256=[a-f0-9]{64}$')
+    if([string]$selectionLines[0] -cne '10.0.405' -or [string]$selectionLines[1] -cne 'exit_code=0' -or -not $globalSelection.Success -or [string]$globalSelection.Groups[0].Value -cne ('global_json_sha256='+[string]$v03.global_json_sha256)){throw 'Run 22 SDK selection file is inconsistent with v03-result.json'}
+    $state.sdk_selection_sha256=(Get-FileHash -LiteralPath $paths.sdk -Algorithm SHA256).Hash.ToLowerInvariant()
+    $state.selected_sdk=[string]$v03.selected_sdk
+    $state.failure_phase='RUN22_CLASSIFIER_REPLAY'
+    $v02=Get-Content -LiteralPath $paths.v02 -Raw|ConvertFrom-Json -ErrorAction Stop
+    $state.nuget_verifier_version=[string]$v02.dotnet.nuget_verifier.version
+    if([string]$v02.dotnet.selected_sdk -cne '10.0.405' -or [string]$state.nuget_verifier_version -cne '7.9.1-rc.57119' -or [string]$v02.package.id -cne 'Microsoft.Windows.SDK.BuildTools' -or [string]$v02.package.version -cne '10.0.26100.9457' -or [long]$v02.package.bytes -ne 22749607L -or [string]$v02.package.sha256 -cne '4c2e0d85f3490e7f7c065c35b4c47fe913b1bc9627e9711ae349b2cdc7edc791' -or [string]$v02.package.hash_gate -cne 'PASS'){throw 'Run 22 V-02 package or SDK identity does not match the accepted pins'}
+    . $ClassifierPath
+    $stdout=Get-Content -LiteralPath $paths.stdout -Raw;$stderr=Get-Content -LiteralPath $paths.stderr -Raw
+    $classification=Get-NuGetV03Evidence -V02 $v02 -PackageBytes 22749607L -PackageSha256 '4c2e0d85f3490e7f7c065c35b4c47fe913b1bc9627e9711ae349b2cdc7edc791' -ExitCode ([int]$v03.exit_code) -Stdout $stdout -Stderr $stderr -RevocationMode ([string]$v03.revocation_mode) -ExpectedPackageId 'Microsoft.Windows.SDK.BuildTools' -ExpectedPackageVersion '10.0.26100.9457' -ExpectedPackageBytes 22749607L -ExpectedPackageSha256 '4c2e0d85f3490e7f7c065c35b4c47fe913b1bc9627e9711ae349b2cdc7edc791'
+    $state.classifier_result=[string]$classification.result;$state.controls=$classification.controls;$state.classifier_blockers=@($classification.blockers)
+    if([string]$classification.result -cne 'PASS_WITH_LIMITATIONS' -or [int]$classification.controls.Count -ne 17 -or @($classification.controls.Values|Where-Object{$_ -cne 'PASS'}).Count -ne 0){throw 'Run 22 current V-0 classifier replay did not pass all 17 controls'}
+    $fixtureOutput=@(& $ClassifierFixtureScriptPath -Run22EvidenceDirectory $evidenceDir 2>&1|ForEach-Object{[string]$_})
+    $testCountLine=@($fixtureOutput|Where-Object{$_ -match '^V03_CLASSIFIER_TESTS=\d+$'})
+    if($testCountLine.Count -ne 1){throw 'Run 22 classifier regression suite did not return exactly one test count'}
+    $state.tests=$testCountLine[0]
+    $state.failure_phase='COMPLETE'
+    $state.result='PASS_HISTORICAL_REPLAY_ONLY'
+    $ready=$true
+  }catch{
+    $state.failure_category=$_.Exception.GetType().Name
+    $state.failure_message=Get-SanitizedExceptionMessage -Exception $_.Exception
+    $state.result='BLOCKED_PENDING_EVIDENCE'
+  }
+  return [pscustomobject]@{Ready=$ready;Replay=[pscustomobject]$state}
+}
 function ConvertTo-ComparableVersion {
   param([Parameter(Mandatory=$true)][string]$Version)
   if($Version -notmatch '^(?<core>\d+(?:\.\d+){1,3})(?:-(?<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$'){throw 'unsupported NuGet semantic version'}
