@@ -1,0 +1,165 @@
+name: SA-01 SignTool Route A qualification
+
+on:
+  push:
+    branches:
+      - sa01/r7-b04-v02
+    paths:
+      - .github/workflows/sa01-sign-tool-route-a-qualification.yml
+      - .github/scripts/sa01-sign-tool-route-a.ps1
+      - .github/scripts/sa01-sign-tool-route-a-run.ps1
+      - tests/sa01-sign-tool-route-a-fixtures.ps1
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: sa01-sign-tool-route-a-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualification:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout pinned validation source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare isolated preflight evidence
+        id: prepare
+        shell: pwsh
+        env:
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:PREFLIGHT_DIR) { throw 'Preflight evidence destination already exists' }
+          New-Item -ItemType Directory -Path $env:PREFLIGHT_DIR -ErrorAction Stop | Out-Null
+          $context = @(
+            'RUN_ID=' + $env:GITHUB_RUN_ID
+            'COMMIT_SHA=' + $env:GITHUB_SHA
+            'RUNNER_OS=' + $env:RUNNER_OS
+            'RUNNER_ARCH=' + $env:RUNNER_ARCH
+            'ImageOS=' + $env:ImageOS
+            'ImageVersion=' + $env:ImageVersion
+            'UTC=' + [DateTimeOffset]::UtcNow.ToString('o')
+          )
+          [IO.File]::WriteAllLines((Join-Path $env:PREFLIGHT_DIR 'hosted-context.txt'), $context, [Text.UTF8Encoding]::new($false))
+
+      - name: Run SignTool Route A fail-closed fixtures
+        id: synthetic
+        shell: pwsh
+        env:
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:PREFLIGHT_DIR 'route-a-fixtures.log'
+          & pwsh -NoLogo -NoProfile -File 'tests/sa01-sign-tool-route-a-fixtures.ps1' *> $log
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $log
+          Add-Content -LiteralPath $log -Value ('PROCESS_EXIT_CODE=' + $code)
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('tests_exit=' + $code)
+          if ($code -ne 0) { throw ('SignTool Route A fixture suite failed with exit code ' + $code) }
+
+      - name: Recover pinned R7-B.03 artifact ZIP
+        id: r7b03
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50340829155
+          artifact-ids: 17246242048
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\r7b03
+
+      - name: Execute conditional static admission, bounded diagnostic, and Route A
+        id: qualify
+        if: steps.synthetic.outcome == 'success' && steps.r7b03.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          R7B03_DOWNLOAD_PATH: ${{ steps.r7b03.outputs.download-path }}
+          R7B03_DOWNLOAD_OUTCOME: ${{ steps.r7b03.outcome }}
+          SA01_PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & '.github/scripts/sa01-sign-tool-route-a-run.ps1'
+
+      - name: Ensure blocked-path evidence is complete
+        if: always()
+        shell: pwsh
+        env:
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          TESTS_EXIT: ${{ steps.synthetic.outputs.tests_exit }}
+          DOWNLOAD_OUTCOME: ${{ steps.r7b03.outcome }}
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-sign-tool-route-a-evidence
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:EXPORT_ROOT -PathType Container)) {
+            New-Item -ItemType Directory -Path (Join-Path $env:EXPORT_ROOT 'evidence') -Force | Out-Null
+            $preflightDestination = Join-Path $env:EXPORT_ROOT 'preflight'
+            if (Test-Path -LiteralPath $env:PREFLIGHT_DIR -PathType Container) {
+              New-Item -ItemType Directory -Path $preflightDestination -Force | Out-Null
+              Get-ChildItem -LiteralPath $env:PREFLIGHT_DIR -File -Recurse -Force | ForEach-Object {
+                $relative = $_.FullName.Substring($env:PREFLIGHT_DIR.Length).TrimStart('\', '/')
+                $target = Join-Path $preflightDestination $relative
+                $parent = Split-Path -Parent $target
+                if (-not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+                Copy-Item -LiteralPath $_.FullName -Destination $target -ErrorAction Stop
+              }
+            }
+            $failure = [ordered]@{
+              status = 'BLOCKED'
+              phase = 'PREQUALIFICATION_GATE'
+              run_id = $env:RUN_ID
+              commit_sha = $env:COMMIT_SHA
+              tests_exit = $env:TESTS_EXIT
+              artifact_download_outcome = $env:DOWNLOAD_OUTCOME
+              production_authorization = 'NOT_GRANTED'
+            }
+            $json = ConvertTo-Json -InputObject $failure -Depth 8
+            [IO.File]::WriteAllText((Join-Path $env:EXPORT_ROOT 'evidence/qualification-failure.json'), $json + "`n", [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText((Join-Path $env:EXPORT_ROOT 'SUMMARY.md'), ('# SignTool Route A qualification blocked before execution' + "`n`nRUN_ID: " + $env:RUN_ID + "`nCOMMIT_SHA: " + $env:COMMIT_SHA + "`n"), [Text.UTF8Encoding]::new($false))
+          }
+          $manifest = Join-Path $env:EXPORT_ROOT 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+            $rows = [Collections.Generic.List[string]]::new()
+            Get-ChildItem -LiteralPath $env:EXPORT_ROOT -File -Recurse -Force | Where-Object { $_.FullName -cne $manifest } | Sort-Object FullName | ForEach-Object {
+              $relative = $_.FullName.Substring($env:EXPORT_ROOT.Length).TrimStart('\', '/').Replace('\', '/')
+              $rows.Add(((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' + $relative) | Out-Null
+            }
+            [IO.File]::WriteAllLines($manifest, $rows, [Text.UTF8Encoding]::new($false))
+          }
+
+      - name: Upload consolidated qualification evidence
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-sign-tool-route-a-qualification-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a-evidence
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Enforce final qualification gate
+        if: always()
+        shell: pwsh
+        env:
+          TESTS_EXIT: ${{ steps.synthetic.outputs.tests_exit }}
+          DOWNLOAD_OUTCOME: ${{ steps.r7b03.outcome }}
+          ROUTE_READY: ${{ steps.qualify.outputs.route_ready }}
+          EVIDENCE_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TESTS_EXIT -cne '0') { throw 'Required SignTool Route A fixture suite did not pass' }
+          if ($env:DOWNLOAD_OUTCOME -cne 'success') { throw 'Pinned R7-B.03 artifact was not recovered' }
+          if ($env:EVIDENCE_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Consolidated evidence artifact was not created' }
+          if ($env:ROUTE_READY -cne 'true') { throw 'One or more mandatory qualification phases remained blocked; see the uploaded evidence artifact and Job Summary' }
