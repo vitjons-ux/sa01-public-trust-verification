@@ -1,0 +1,186 @@
+name: FAST-SA01 Route A Phase A corrective 24
+
+on:
+  push:
+    branches:
+      - sa01/route-a-phase-a-corrective-24
+    paths:
+      - .github/workflows/sa01-route-a-phase-a-corrective-24.yml
+      - .github/scripts/sa01-sign-tool-route-a.ps1
+      - .github/scripts/sa01-sign-tool-route-a-run.ps1
+      - .github/scripts/sa01-route-a-phase-a-corrective-24.ps1
+      - tests/sa01-sign-tool-route-a-fixtures.ps1
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: sa01-route-a-phase-a-corrective-24-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  phase-a:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout pinned validation source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare bounded Phase A preflight metadata
+        id: preflight
+        shell: pwsh
+        env:
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-phase-a-corrective-24-preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:PREFLIGHT_DIR) { throw 'Phase A preflight path already exists' }
+          New-Item -ItemType Directory -Path $env:PREFLIGHT_DIR -ErrorAction Stop | Out-Null
+          $reg = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+          $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+          $rows = @(
+            'RUN_ID=' + $env:GITHUB_RUN_ID
+            'COMMIT_SHA=' + $env:GITHUB_SHA
+            'RUNNER_OS=' + $env:RUNNER_OS
+            'RUNNER_ARCH=' + $env:RUNNER_ARCH
+            'IMAGE_OS=' + $env:ImageOS
+            'IMAGE_VERSION=' + $env:ImageVersion
+            'OS_CAPTION=' + [string]$os.Caption
+            'OS_BUILD=' + [string]$reg.CurrentBuild + '.' + [string]$reg.UBR
+            'UTC=' + [DateTimeOffset]::UtcNow.ToString('o')
+          )
+          [IO.File]::WriteAllLines((Join-Path $env:PREFLIGHT_DIR 'hosted-context.txt'), $rows, [Text.UTF8Encoding]::new($false))
+
+      - name: Run fail-closed Phase A regression fixtures
+        id: synthetic
+        shell: pwsh
+        env:
+          LOG_PATH: ${{ runner.temp }}\sa01-phase-a-corrective-24-fixtures.log
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoLogo -NoProfile -File 'tests/sa01-sign-tool-route-a-fixtures.ps1' *> $env:LOG_PATH
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $env:LOG_PATH
+          Add-Content -LiteralPath $env:LOG_PATH -Value ('PROCESS_EXIT_CODE=' + $code)
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('tests_exit=' + $code)
+          if ($code -ne 0) { throw ('Phase A regression fixtures failed with exit code ' + $code) }
+
+      - name: Recover pinned R7-B.03 SDK package evidence ZIP
+        id: r7b03
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50340829155
+          artifact-ids: 17246242048
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\r7b03
+
+      - name: Recover accepted Run 24 MSRC baseline ZIP
+        id: run24baseline
+        if: steps.synthetic.outcome == 'success' && steps.r7b03.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50841367635
+          artifact-ids: 17455208832
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\run24-baseline
+
+      - name: Execute Phase A only
+        id: phasea
+        if: steps.synthetic.outcome == 'success' && steps.r7b03.outcome == 'success' && steps.run24baseline.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          R7B03_PATH: ${{ steps.r7b03.outputs.download-path }}
+          R7B03_OUTCOME: ${{ steps.r7b03.outcome }}
+          RUN24_PATH: ${{ steps.run24baseline.outputs.download-path }}
+          RUN24_OUTCOME: ${{ steps.run24baseline.outcome }}
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-phase-a-corrective-24-preflight
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-phase-a-corrective-24-evidence
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoLogo -NoProfile -File '.github/scripts/sa01-route-a-phase-a-corrective-24.ps1' -R7B03DownloadPath $env:R7B03_PATH -R7B03DownloadOutcome $env:R7B03_OUTCOME -Run24BaselineDownloadPath $env:RUN24_PATH -Run24BaselineDownloadOutcome $env:RUN24_OUTCOME -EvidenceRoot $env:EXPORT_ROOT -PreflightDirectory $env:PREFLIGHT_DIR
+          $code = $LASTEXITCODE
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('script_exit=' + $code)
+          if ($code -ne 0) { throw ('Phase A script exited with ' + $code) }
+
+      - name: Finalize bounded Phase A evidence on all paths
+        if: always()
+        shell: pwsh
+        env:
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-phase-a-corrective-24-evidence
+          PHASE_A_OUTCOME: ${{ steps.phasea.outcome }}
+          R7B03_OUTCOME: ${{ steps.r7b03.outcome }}
+          RUN24_OUTCOME: ${{ steps.run24baseline.outcome }}
+          TESTS_EXIT: ${{ steps.synthetic.outputs.tests_exit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:EXPORT_ROOT -PathType Container)) {
+            New-Item -ItemType Directory -Path (Join-Path $env:EXPORT_ROOT 'evidence') -Force | Out-Null
+            $failure = [ordered]@{ phase='A_STATIC_ADMISSION'; status='BLOCKED'; phase_b='NOT_RUN'; phase_c='NOT_RUN'; run_id=$env:GITHUB_RUN_ID; commit_sha=$env:GITHUB_SHA; regression_exit=$env:TESTS_EXIT; r7b03_download=$env:R7B03_OUTCOME; run24_download=$env:RUN24_OUTCOME; phase_a_step=$env:PHASE_A_OUTCOME; production_authorization='NOT_GRANTED' }
+            $json = ConvertTo-Json -InputObject $failure -Depth 8
+            $jsonPath = Join-Path $env:EXPORT_ROOT 'evidence/phase-a-failure.json'
+            [IO.File]::WriteAllText($jsonPath, $json + "`n", [Text.UTF8Encoding]::new($false))
+            $reportPath = Join-Path $env:EXPORT_ROOT 'JARVIS_VERIFICATION_SA01_ROUTE_A_PHASE_A_CORRECTIVE_24.txt'
+            [IO.File]::WriteAllLines($reportPath, @('FAST-SA01-ROUTE-A-PHASE-A-CORRECTIVE-24','RUN_ID=' + $env:GITHUB_RUN_ID,'COMMIT_SHA=' + $env:GITHUB_SHA,'PHASE_A_RESULT=BLOCKED','PHASE_B=NOT_RUN','PHASE_C=NOT_RUN','REGRESSION_EXIT=' + $env:TESTS_EXIT,'R7B03_DOWNLOAD=' + $env:R7B03_OUTCOME,'RUN24_DOWNLOAD=' + $env:RUN24_OUTCOME,'PHASE_A_STEP=' + $env:PHASE_A_OUTCOME,'PRODUCTION_AUTHORIZATION=NOT_GRANTED'), [Text.UTF8Encoding]::new($false))
+            $reportHash = (Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllLines((Join-Path $env:EXPORT_ROOT 'SUMMARY.md'), @('# FAST-SA01 Phase A blocked before Phase A execution','','RUN_ID: ' + $env:GITHUB_RUN_ID,'COMMIT_SHA: ' + $env:GITHUB_SHA,'PHASE_A_RESULT: BLOCKED','EXACT_BLOCKER_CATEGORIES: PHASE_A_PRECONDITION_OR_SCRIPT_FAILURE','REPORT_SHA256: ' + $reportHash,'PHASE_B: NOT_RUN','PHASE_C: NOT_RUN'), [Text.UTF8Encoding]::new($false))
+          }
+          $reportPath = Join-Path $env:EXPORT_ROOT 'JARVIS_VERIFICATION_SA01_ROUTE_A_PHASE_A_CORRECTIVE_24.txt'
+          if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+            [IO.File]::WriteAllLines($reportPath, @('FAST-SA01-ROUTE-A-PHASE-A-CORRECTIVE-24','RUN_ID=' + $env:GITHUB_RUN_ID,'COMMIT_SHA=' + $env:GITHUB_SHA,'PHASE_A_RESULT=BLOCKED','PHASE_A_STEP=' + $env:PHASE_A_OUTCOME,'R7B03_DOWNLOAD=' + $env:R7B03_OUTCOME,'RUN24_DOWNLOAD=' + $env:RUN24_OUTCOME,'TESTS_EXIT=' + $env:TESTS_EXIT,'PHASE_B=NOT_RUN','PHASE_C=NOT_RUN','PRODUCTION_AUTHORIZATION=NOT_GRANTED'), [Text.UTF8Encoding]::new($false))
+          }
+          $summaryPath = Join-Path $env:EXPORT_ROOT 'SUMMARY.md'
+          if (-not (Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
+            $reportHash = (Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllLines($summaryPath, @('# FAST-SA01 Phase A blocked','','RUN_ID: ' + $env:GITHUB_RUN_ID,'COMMIT_SHA: ' + $env:GITHUB_SHA,'PHASE_A_RESULT: BLOCKED','EXACT_BLOCKER_CATEGORIES: PHASE_A_REPORT_NOT_PRODUCED','REPORT_SHA256: ' + $reportHash,'PHASE_B: NOT_RUN','PHASE_C: NOT_RUN'), [Text.UTF8Encoding]::new($false))
+          }
+          $manifest = [IO.Path]::GetFullPath((Join-Path $env:EXPORT_ROOT 'SHA256SUMS'))
+          $rows = [Collections.Generic.List[string]]::new()
+          Get-ChildItem -LiteralPath $env:EXPORT_ROOT -File -Recurse -Force | ForEach-Object {
+            if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'evidence export reparse point rejected' }
+            if ([IO.Path]::GetFullPath($_.FullName) -cne $manifest) {
+              $relative = $_.FullName.Substring($env:EXPORT_ROOT.Length).TrimStart('\', '/').Replace('\', '/')
+              $rows.Add(((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' + $relative) | Out-Null
+            }
+          }
+          [IO.File]::WriteAllLines($manifest, $rows, [Text.UTF8Encoding]::new($false))
+
+      - name: Upload Phase A evidence artifact
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-route-a-phase-a-corrective-24-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-route-a-phase-a-corrective-24-evidence
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Enforce Phase A result only
+        if: always()
+        shell: pwsh
+        env:
+          TESTS_EXIT: ${{ steps.synthetic.outputs.tests_exit }}
+          R7B03_OUTCOME: ${{ steps.r7b03.outcome }}
+          RUN24_OUTCOME: ${{ steps.run24baseline.outcome }}
+          PHASE_A_OUTCOME: ${{ steps.phasea.outcome }}
+          PHASE_A_READY: ${{ steps.phasea.outputs.phase_a_ready }}
+          EVIDENCE_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TESTS_EXIT -cne '0') { throw 'Required Phase A regression fixtures did not pass' }
+          if ($env:R7B03_OUTCOME -cne 'success') { throw 'Pinned R7-B.03 evidence artifact recovery failed' }
+          if ($env:RUN24_OUTCOME -cne 'success') { throw 'Accepted Run 24 baseline artifact recovery failed' }
+          if ($env:PHASE_A_OUTCOME -cne 'success') { throw 'Phase A execution did not complete; see evidence artifact' }
+          if ($env:PHASE_A_READY -cne 'true') { throw 'Phase A mandatory gates remain blocked; Phase B and C were not run' }
+          if ($env:EVIDENCE_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Phase A evidence artifact was not uploaded' }
