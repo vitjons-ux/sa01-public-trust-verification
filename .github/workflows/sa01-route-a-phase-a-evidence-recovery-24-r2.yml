@@ -1,28 +1,36 @@
-name: FAST-SA01 Route A Phase A R2 evidence recovery
+name: FAST-SA01 Route A Phase A R3 evidence recovery
 on:
   push:
     branches:
       - sa01/route-a-phase-a-corrective-24
     paths:
       - .github/workflows/sa01-route-a-phase-a-evidence-recovery-24-r2.yml
+      - .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r3.ps1
 permissions:
   actions: read
   contents: read
 concurrency:
-  group: sa01-route-a-phase-a-evidence-recovery-24-r2-${{ github.ref }}
+  group: sa01-route-a-phase-a-evidence-recovery-24-r3-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   recover:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout pinned validation source
+        id: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Download existing Phase A evidence ZIP
+      - name: Run synthetic recovery regression tests
+        id: synthetic
+        shell: pwsh
+        run: |
+          & .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r3.ps1 -Mode SelfTest -HelperPath '.github/scripts/sa01-r7-b04-validation-functions.ps1' -TempRoot $env:RUNNER_TEMP
+      - name: Download pinned historical Phase A artifact
         id: source
+        if: steps.synthetic.outcome == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -31,134 +39,61 @@ jobs:
           artifact-ids: 17665958627
           skip-decompress: true
           digest-mismatch: error
-          path: ${{ runner.temp }}\sa01-route-a-r2-source
-      - name: Verify archive and create compact decision evidence
-        if: always()
+          path: ${{ runner.temp }}\sa01-route-a-r3-source
+      - name: Verify source archive and save compact decision evidence
+        id: recover
+        if: always() && steps.checkout.outcome == 'success'
         shell: pwsh
         env:
+          PREFLIGHT_OUTCOME: ${{ steps.synthetic.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.source.outcome }}
           DOWNLOAD_ROOT: ${{ steps.source.outputs.download-path }}
-          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-r2-decision
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-r3-decision
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          Set-StrictMode -Version Latest
-          $expectedBytes = 593930465L
-          $expectedZip = 'd933b090e5198a99b61077a9b3338ebed7efa49e1461251375f370c18b036163'
-          $expectedReport = 'b0886fc8a8c5a43d91a0d83c39b1e51be80d8bd137623925bcea4429a0b7d095'
-          $root = [IO.Path]::GetFullPath($env:EXPORT_ROOT)
-          if (Test-Path -LiteralPath $root) { throw 'decision export path already exists' }
-          New-Item -ItemType Directory -Path (Join-Path $root 'evidence') | Out-Null
-          $phase = [ordered]@{}
-          foreach ($n in @('result','ready','api_set_contracts_total','api_set_contracts_resolved','api_set_contracts_unknown','required_imports_unresolved','delay_imports_unresolved','dependency_cycles_resolved','dependency_cycles_unknown','dependency_closure_result','windows_advisory_result','sdk_advisory_result','runtime_advisory_result','msrc_snapshot_freshness','msrc_revision_binding','blockers','readiness_blockers')) { $phase[$n] = 'NOT_PRODUCED' }
-          $closure = [ordered]@{}
-          foreach ($n in @('schema','api_set_contract_count','api_set_contract_resolved','api_set_contract_unknown','required_import_unresolved_count','delay_import_unresolved_count','edge_count','resolved_dependency_cycle_count','unknown_dependency_cycle_count','unbound_edge_count')) { $closure[$n] = 'NOT_PRODUCED' }
-          $state = [ordered]@{ source_run_id=51340804705; source_job_id=158611270395; source_commit='9f4a9490dbc9dceb909ac03759a01d7ac78614a7'; source_artifact_id=17665958627; expected_zip_bytes=$expectedBytes; expected_zip_sha256=$expectedZip; actual_zip_bytes='NOT_VERIFIED'; actual_zip_sha256='NOT_VERIFIED'; root_manifest_path='NOT_VERIFIED'; root_manifest_sha256='NOT_VERIFIED'; root_manifest_files_verified='NOT_VERIFIED'; expanded_bytes='NOT_VERIFIED'; hosted_report_expected_sha256=$expectedReport; hosted_report_actual_sha256='NOT_PRODUCED'; hosted_report_sha256_match='NOT_PRODUCED'; phase_a_readiness_gates='NOT_PRODUCED'; phase_a=$phase; static_closure=$closure; files=[ordered]@{}; recovery_result='BLOCKED'; blockers=[Collections.Generic.List[string]]::new() }
-          function Get-R2([object]$o,[string]$k) { if ($null -eq $o) { return 'NOT_PRODUCED' }; if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($k)) { return $o[$k] }; return 'NOT_PRODUCED' }; $p=$o.PSObject.Properties[$k]; if ($p) { return $p.Value }; return 'NOT_PRODUCED' }
-          function Show-R2([object]$v) { if ($null -eq $v) { return 'NOT_PRODUCED' }; if ($v -is [string]) { return $v }; if ($v -is [Array]) { if ($v.Count -eq 0) { return 'NONE' }; return (@($v | ForEach-Object { [string]$_ }) -join ' | ') }; return [string]$v }
-          try {
-            $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
-            $download = [IO.Path]::GetFullPath($env:DOWNLOAD_ROOT)
-            if (-not (Test-Path -LiteralPath $download -PathType Container)) { throw 'download directory missing' }
-            $di = Get-Item -LiteralPath $download -Force
-            if (($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $download.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase)) { throw 'download path reparse or scope check failed' }
-            $helper = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/sa01-r7-b04-validation-functions.ps1'
-            if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'verified archive helper missing' }
-            . $helper
-            $zips = @(Get-ChildItem -LiteralPath $download -Filter '*.zip' -File -Recurse -Force)
-            if ($zips.Count -ne 1) { throw ('ZIP count ' + $zips.Count + '; expected one') }
-            $zip = Resolve-ExpectedArtifactZip -Directory $download -ExpectedSha256 $expectedZip -MaximumBytes $expectedBytes
-            if ($zip.Length -ne $expectedBytes) { throw 'ZIP byte count mismatch' }
-            $state.actual_zip_bytes = [long]$zip.Length
-            $state.actual_zip_sha256 = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($state.actual_zip_sha256 -cne $expectedZip) { throw 'ZIP digest mismatch' }
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $a = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
-            try {
-              $m = @($a.Entries | Where-Object { $_.FullName -ceq 'SHA256SUMS' })
-              if ($m.Count -ne 1 -or $m[0].Length -gt 1000000L) { throw 'root SHA256SUMS missing, ambiguous, or oversized' }
-              $s = $m[0].Open()
-              try { $mh = (Get-FileHash -InputStream $s -Algorithm SHA256).Hash.ToLowerInvariant() } finally { $s.Dispose() }
-            } finally { $a.Dispose() }
-            $dest = Join-Path $env:RUNNER_TEMP ('sa01-r2-verified-' + [guid]::NewGuid().ToString('N'))
-            $x = Expand-VerifiedArchive -ArchivePath $zip.FullName -ExpectedArchiveSha256 $expectedZip -ManifestPath 'SHA256SUMS' -ExpectedManifestSha256 $mh -Destination $dest -MaximumArchiveBytes $expectedBytes -MaximumEntryBytes 100000000L -MaximumTotalBytes 700000000L
-            if ($x.Result -cne 'PASS' -or $x.ArchiveBytes -ne $expectedBytes -or $x.ArchiveSha256 -cne $expectedZip -or $x.PathBase -cne 'archive-root') { throw 'archive helper did not verify full root-manifest coverage' }
-            $state.root_manifest_path = [string]$x.ManifestPath
-            $state.root_manifest_sha256 = [string]$x.ManifestSha256
-            $state.root_manifest_files_verified = [int]$x.VerifiedFiles
-            $state.expanded_bytes = [long]$x.ExpandedBytes
-            $paths = @('evidence/phase-a-corrective-24-result.json','evidence/phase-a-static-admission.json','evidence/phase-a-readiness-gates.json','evidence/static-module-closure.json','SUMMARY.md','JARVIS_VERIFICATION_SA01_ROUTE_A_PHASE_A_CORRECTIVE_24.txt')
-            foreach ($r in $paths) {
-              $src = Join-Path $dest $r
-              if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { $state.files[$r]='NOT_PRODUCED'; $state.blockers.Add($r + ' NOT_PRODUCED') | Out-Null; continue }
-              $it=Get-Item -LiteralPath $src -Force
-              if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('reparse point rejected: ' + $r) }
-              $h=(Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
-              $dst=Join-Path (Join-Path $root 'evidence') $r
-              $par=Split-Path -Parent $dst
-              if (-not (Test-Path -LiteralPath $par -PathType Container)) { New-Item -ItemType Directory -Path $par -Force | Out-Null }
-              [IO.File]::Copy($src,$dst,$false)
-              $state.files[$r]=[ordered]@{bytes=[long]$it.Length;sha256=$h;copied_to=$dst.Substring($root.Length).TrimStart('\','/').Replace('\','/')}
-              if ($r -ceq 'JARVIS_VERIFICATION_SA01_ROUTE_A_PHASE_A_CORRECTIVE_24.txt') { $state.hosted_report_actual_sha256=$h; $state.hosted_report_sha256_match=if($h -ceq $expectedReport){'PASS'}else{'FAIL'} }
-            }
-            $rp=Join-Path $dest 'evidence/phase-a-corrective-24-result.json'
-            if (Test-Path -LiteralPath $rp -PathType Leaf) {
-              $j=Get-Content -LiteralPath $rp -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -Depth 32 -ErrorAction Stop
-              foreach ($n in @('phase_a_result','phase_a_ready','api_set_contracts_total','api_set_contracts_resolved','api_set_contracts_unknown','required_imports_unresolved','delay_imports_unresolved','dependency_cycles_resolved','dependency_cycles_unknown','dependency_closure_result','windows_advisory_result','sdk_advisory_result','runtime_advisory_result','msrc_snapshot_freshness','msrc_revision_binding','blockers','phase_a_readiness_blockers')) { $state.phase_a[$n]=Show-R2 (Get-R2 $j $n) }
-            }
-            $cp=Join-Path $dest 'evidence/static-module-closure.json'
-            if (Test-Path -LiteralPath $cp -PathType Leaf) {
-              $c=Get-Content -LiteralPath $cp -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -Depth 32 -ErrorAction Stop
-              foreach ($n in @('schema','api_set_contract_count','api_set_contract_resolved','api_set_contract_unknown','required_import_unresolved_count','delay_import_unresolved_count','edge_count','resolved_dependency_cycle_count','unknown_dependency_cycle_count','unbound_edge_count')) { $state.static_closure[$n]=Show-R2 (Get-R2 $c $n) }
-            }
-            if ($state.hosted_report_sha256_match -cne 'PASS') { $state.blockers.Add('hosted TXT report hash absent or mismatch') | Out-Null }
-            if ($state.blockers.Count -eq 0) { $state.recovery_result='PASS_WITH_LIMITATIONS' }
-          } catch { $state.blockers.Add('RECOVERY_BLOCKER: ' + $_.Exception.GetType().Name + ': ' + $_.Exception.Message) | Out-Null }
-          $state.phase_a_readiness_gates=if($state.phase_a.ready -eq 'False'){'BLOCKED'}elseif($state.phase_a.ready -eq 'True'){'PASS_WITH_LIMITATIONS'}else{'NOT_PRODUCED'}
-          $exact=if($state.phase_a.readiness_blockers -cne 'NOT_PRODUCED'){$state.phase_a.readiness_blockers}elseif($state.phase_a.blockers -cne 'NOT_PRODUCED'){$state.phase_a.blockers}elseif($state.blockers.Count){$state.blockers -join ' | '}else{'NOT_PRODUCED'}
-          $lines=@(
-            'FAST-SA01-ROUTE-A-PHASE-A-CORRECTIVE-24-R2-EVIDENCE',
-            'SOURCE_RUN=51340804705','SOURCE_JOB=158611270395','SOURCE_COMMIT=9f4a9490dbc9dceb909ac03759a01d7ac78614a7','SOURCE_ARTIFACT=17665958627',
-            'ROOT_MANIFEST_VERIFICATION=' + $(if($state.root_manifest_files_verified -ne 'NOT_VERIFIED'){'PASS'}else{'BLOCKED'}),
-            'ROOT_MANIFEST_SHA256=' + $state.root_manifest_sha256,'ROOT_MANIFEST_FILES_VERIFIED=' + $state.root_manifest_files_verified,
-            'HOSTED_REPORT_SHA256_EXPECTED=' + $state.hosted_report_expected_sha256,'HOSTED_REPORT_SHA256_ACTUAL=' + $state.hosted_report_actual_sha256,'HOSTED_REPORT_SHA256_MATCH=' + $state.hosted_report_sha256_match,
-            'API_SET_CONTRACTS_TOTAL=' + $state.phase_a.api_set_contracts_total,'API_SET_CONTRACTS_RESOLVED=' + $state.phase_a.api_set_contracts_resolved,'API_SET_CONTRACTS_UNKNOWN=' + $state.phase_a.api_set_contracts_unknown,
-            'REQUIRED_IMPORTS_UNRESOLVED=' + $state.phase_a.required_imports_unresolved,'DELAY_IMPORTS_UNRESOLVED=' + $state.phase_a.delay_imports_unresolved,
-            'DEPENDENCY_CYCLES_RESOLVED=' + $state.phase_a.dependency_cycles_resolved,'DEPENDENCY_CYCLES_UNKNOWN=' + $state.phase_a.dependency_cycles_unknown,'DEPENDENCY_CLOSURE_RESULT=' + $state.phase_a.dependency_closure_result,
-            'WINDOWS_ADVISORY_RESULT=' + $state.phase_a.windows_advisory_result,'SDK_ADVISORY_RESULT=' + $state.phase_a.sdk_advisory_result,'RUNTIME_ADVISORY_RESULT=' + $state.phase_a.runtime_advisory_result,
-            'MSRC_SNAPSHOT_FRESHNESS=' + $state.phase_a.msrc_snapshot_freshness,'MSRC_REVISION_BINDING=' + $state.phase_a.msrc_revision_binding,
-            'PHASE_A_READINESS_GATES=' + $state.phase_a_readiness_gates,'PHASE_A_READINESS_BLOCKERS=' + $state.phase_a.readiness_blockers,'PHASE_A_BLOCKERS=' + $state.phase_a.blockers,
-            'RECOVERY23_REFERENCE=APISET_TOTAL_612; EDGES_11536; CYCLES_RESOLVED_5; CYCLES_UNKNOWN_0; UNBOUND_EDGES_7602; CLOSURE_BLOCKED (historical recorded values)',
-            'RECOVERY23_COMPARISON=' + $(if($state.static_closure.schema -ceq 'sa01-static-dependency-closure-v3'){'current schema v3 metrics are in evidence index; historic values are recorded reference only'}else{'NOT_COMPARABLE: current closure schema unavailable or differs'}),
-            'RECOVERY_RESULT=' + $state.recovery_result,'EXACT_REMAINING_BLOCKERS=' + $exact,'PHASE_B=NOT_RUN','PHASE_C=NOT_RUN','R7_B04=PASS_WITH_LIMITATIONS','PRODUCTION_AUTHORIZATION=NOT_GRANTED'
-          )
-          $statePath=Join-Path $root 'evidence/artifact-recovery-index.json'
-          [IO.File]::WriteAllText($statePath,(ConvertTo-Json -InputObject $state -Depth 40)+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
-          $report=Join-Path $root 'JARVIS_VERIFICATION_SA01_ROUTE_A_PHASE_A_CORRECTIVE_24_R2.txt'
-          [IO.File]::WriteAllLines($report,$lines,[Text.UTF8Encoding]::new($false))
-          $summary=@('# FAST-SA01 Route A Phase A R2 evidence recovery','')+@($lines|ForEach-Object{'- '+$_})
-          [IO.File]::WriteAllLines((Join-Path $root 'SUMMARY.md'),$summary,[Text.UTF8Encoding]::new($false))
-          $manifest=Join-Path $root 'SHA256SUMS';$rows=[Collections.Generic.List[string]]::new()
-          Get-ChildItem -LiteralPath $root -File -Recurse -Force | ForEach-Object { if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'decision evidence reparse point rejected' }; if ([IO.Path]::GetFullPath($_.FullName) -cne [IO.Path]::GetFullPath($manifest)) { $rel=$_.FullName.Substring($root.Length).TrimStart('\','/').Replace('\','/'); $rows.Add(((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())+'  '+$rel) | Out-Null } }
-          [IO.File]::WriteAllLines($manifest,$rows,[Text.UTF8Encoding]::new($false))
-          foreach($line in $lines){Write-Output $line}
-          if($env:GITHUB_STEP_SUMMARY){[IO.File]::WriteAllLines($env:GITHUB_STEP_SUMMARY,$summary,[Text.UTF8Encoding]::new($false))}
+          & .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r3.ps1 -Mode Recover -HelperPath '.github/scripts/sa01-r7-b04-validation-functions.ps1' -TempRoot $env:RUNNER_TEMP -ArchiveDirectory $env:DOWNLOAD_ROOT -ExportRoot $env:EXPORT_ROOT -PreflightOutcome $env:PREFLIGHT_OUTCOME -DownloadOutcome $env:DOWNLOAD_OUTCOME
+          $summaryPath = Join-Path $env:EXPORT_ROOT 'SUMMARY.md'
+          if (Test-Path -LiteralPath $summaryPath -PathType Leaf) { Get-Content -LiteralPath $summaryPath -Raw | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
       - name: Upload compact decision evidence
         id: upload
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: sa01-route-a-phase-a-r2-decision-${{ github.run_id }}
-          path: ${{ runner.temp }}\sa01-route-a-r2-decision
+          name: sa01-route-a-phase-a-r3-decision-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-route-a-r3-decision
           if-no-files-found: error
           compression-level: 6
           retention-days: 90
-      - name: Report compact artifact identity
+      - name: Emit compact artifact identity
+        id: identity
         if: always()
         shell: pwsh
         env:
           COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           COMPACT_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: |
+          Write-Output ('COMPACT_ARTIFACT_ID=' + $env:COMPACT_ARTIFACT_ID)
+          Write-Output ('COMPACT_ARTIFACT_SHA256=' + $env:COMPACT_ARTIFACT_DIGEST)
+      - name: Final fail-closed evidence gate
+        if: always()
+        shell: pwsh
+        env:
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-r3-decision
+          COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          COMPACT_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
           $ErrorActionPreference = 'Stop'
+          $indexPath = Join-Path $env:EXPORT_ROOT 'evidence/artifact-recovery-index.json'
+          if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) { throw 'compact recovery index was not saved' }
+          $index = Get-Content -LiteralPath $indexPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -Depth 60 -ErrorAction Stop
+          if ($index.recovery_result -cne 'PASS_WITH_LIMITATIONS') { throw ('evidence recovery blocked: ' + ($index.recovery_blockers -join ' | ')) }
+          if ($index.root_manifest_files_verified -isnot [long] -or $index.root_manifest_files_verified -ne $index.root_manifest_payload_files) { throw 'root manifest coverage is not verified' }
+          if ($index.hosted_report_sha256_match -cne 'PASS') { throw 'hosted report hash is not verified' }
+          if ($index.self_tests -cne '8/8 PASS') { throw 'synthetic recovery tests did not pass' }
+          if ($index.phase_b -cne 'NOT_RUN' -or $index.phase_c -cne 'NOT_RUN') { throw 'unauthorized later phase marker detected' }
+          if ([string]::IsNullOrWhiteSpace($env:COMPACT_ARTIFACT_ID) -or $env:COMPACT_ARTIFACT_DIGEST -notmatch '^sha256:[a-f0-9]{64}$') { throw 'compact artifact identity was not established' }
+          Write-Output 'FINAL_EVIDENCE_GATE=PASS_WITH_LIMITATIONS'
+          Write-Output ('ROOT_MANIFEST_FILES_VERIFIED=' + $index.root_manifest_files_verified)
+          Write-Output ('HOSTED_REPORT_SHA256_MATCH=' + $index.hosted_report_sha256_match)
           Write-Output ('COMPACT_ARTIFACT_ID=' + $env:COMPACT_ARTIFACT_ID)
           Write-Output ('COMPACT_ARTIFACT_SHA256=' + $env:COMPACT_ARTIFACT_DIGEST)
