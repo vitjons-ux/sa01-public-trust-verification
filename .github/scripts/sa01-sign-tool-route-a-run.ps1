@@ -1,6 +1,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-$repoRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+$repoRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $PSScriptRoot 'sa01-sign-tool-route-a.ps1')
 . (Join-Path $PSScriptRoot 'sa01-r7-b04-validation-functions.ps1')
 

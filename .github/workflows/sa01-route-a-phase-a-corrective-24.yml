@@ -10,6 +10,7 @@ on:
       - .github/scripts/sa01-sign-tool-route-a-run.ps1
       - .github/scripts/sa01-route-a-phase-a-corrective-24.ps1
       - tests/sa01-sign-tool-route-a-fixtures.ps1
+      - tests/sa01-route-a-phase-a-corrective-24-smoke.ps1
 
 permissions:
   actions: read
@@ -62,11 +63,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & pwsh -NoLogo -NoProfile -File 'tests/sa01-sign-tool-route-a-fixtures.ps1' *> $env:LOG_PATH
-          $code = $LASTEXITCODE
+          $fixturesCode = $LASTEXITCODE
           Get-Content -LiteralPath $env:LOG_PATH
-          Add-Content -LiteralPath $env:LOG_PATH -Value ('PROCESS_EXIT_CODE=' + $code)
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('tests_exit=' + $code)
-          if ($code -ne 0) { throw ('Phase A regression fixtures failed with exit code ' + $code) }
+          if ($fixturesCode -ne 0) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('tests_exit=' + $fixturesCode); throw ('Phase A regression fixtures failed with exit code ' + $fixturesCode) }
+          & pwsh -NoLogo -NoProfile -File 'tests/sa01-route-a-phase-a-corrective-24-smoke.ps1' *> $env:LOG_PATH
+          $smokeCode = $LASTEXITCODE
+          Get-Content -LiteralPath $env:LOG_PATH
+          Add-Content -LiteralPath $env:LOG_PATH -Value ('FIXTURE_EXIT_CODE=' + $fixturesCode + '; WRAPPER_SMOKE_EXIT_CODE=' + $smokeCode)
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('tests_exit=' + $smokeCode)
+          if ($smokeCode -ne 0) { throw ('Phase A wrapper smoke failed with exit code ' + $smokeCode) }
 
       - name: Recover pinned R7-B.03 SDK package evidence ZIP
         id: r7b03
