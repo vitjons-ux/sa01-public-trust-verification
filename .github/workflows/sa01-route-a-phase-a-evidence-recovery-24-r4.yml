@@ -1,0 +1,103 @@
+name: FAST-SA01 Route A Phase A R4 evidence recovery
+on:
+  push:
+    branches:
+      - sa01/route-a-phase-a-corrective-24
+    paths:
+      - .github/workflows/sa01-route-a-phase-a-evidence-recovery-24-r4.yml
+      - .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r4.ps1
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: sa01-route-a-phase-a-evidence-recovery-24-r4-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pinned validation source
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Run synthetic recovery regression tests
+        id: synthetic
+        shell: pwsh
+        run: |
+          & .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r4.ps1 -Mode SelfTest -HelperPath '.github/scripts/sa01-r7-b04-validation-functions.ps1' -TempRoot $env:RUNNER_TEMP
+      - name: Download pinned historical Phase A artifact
+        id: source
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51340804705
+          artifact-ids: 17665958627
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-route-a-r4-source
+      - name: Verify archive, export primary evidence, and record semantic results
+        id: recover
+        if: always() && steps.checkout.outcome == 'success'
+        shell: pwsh
+        env:
+          PREFLIGHT_OUTCOME: ${{ steps.synthetic.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.source.outcome }}
+          DOWNLOAD_ROOT: ${{ steps.source.outputs.download-path }}
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-r4-decision
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          & .github/scripts/sa01-route-a-phase-a-evidence-recovery-24-r4.ps1 -Mode Recover -HelperPath '.github/scripts/sa01-r7-b04-validation-functions.ps1' -TempRoot $env:RUNNER_TEMP -ArchiveDirectory $env:DOWNLOAD_ROOT -ExportRoot $env:EXPORT_ROOT -PreflightOutcome $env:PREFLIGHT_OUTCOME -DownloadOutcome $env:DOWNLOAD_OUTCOME
+          $summaryPath = Join-Path $env:EXPORT_ROOT 'SUMMARY.md'
+          if (Test-Path -LiteralPath $summaryPath -PathType Leaf) { Get-Content -LiteralPath $summaryPath -Raw | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
+      - name: Upload compact evidence, including primary evidence when semantic parsing blocks
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-route-a-phase-a-r4-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-route-a-r4-decision
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 90
+      - name: Emit compact artifact identity
+        id: identity
+        if: always()
+        shell: pwsh
+        env:
+          COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          COMPACT_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          Write-Output ('COMPACT_ARTIFACT_ID=' + $env:COMPACT_ARTIFACT_ID)
+          Write-Output ('COMPACT_ARTIFACT_SHA256=' + $env:COMPACT_ARTIFACT_DIGEST)
+      - name: Final fail-closed evidence gate
+        if: always()
+        shell: pwsh
+        env:
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-route-a-r4-decision
+          COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          COMPACT_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $indexPath = Join-Path $env:EXPORT_ROOT 'evidence/artifact-recovery-index.json'
+          if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) { throw 'compact recovery index was not saved' }
+          $index = Get-Content -LiteralPath $indexPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -Depth 60 -ErrorAction Stop
+          if ($index.root_manifest_files_verified -isnot [long] -or $index.root_manifest_files_verified -ne $index.root_manifest_payload_files) { throw 'root manifest coverage is not verified' }
+          if ($index.primary_evidence_export -cne 'PASS') { throw ('primary evidence export blocked: ' + ($index.recovery_blockers -join ' | ')) }
+          if ($index.hosted_report_sha256_match -cne 'PASS') { throw 'hosted report hash was not verified before semantic parsing' }
+          if ($index.semantic_parser_result -cnotin @('PASS','PASS_WITH_LIMITATIONS')) { throw ('semantic parser blocked after primary evidence export: ' + $index.semantic_parser_diagnostic) }
+          if ($index.recovery_result -cne 'PASS_WITH_LIMITATIONS') { throw ('evidence recovery blocked: ' + ($index.recovery_blockers -join ' | ')) }
+          if ($index.self_tests -cne '13/13 PASS') { throw 'synthetic recovery tests did not pass' }
+          if ($index.phase_b -cne 'NOT_RUN' -or $index.phase_c -cne 'NOT_RUN') { throw 'unauthorized later phase marker detected' }
+          if ([string]::IsNullOrWhiteSpace($env:COMPACT_ARTIFACT_ID) -or $env:COMPACT_ARTIFACT_DIGEST -notmatch '^sha256:[a-f0-9]{64}$') { throw 'compact artifact identity was not established' }
+          Write-Output 'FINAL_EVIDENCE_GATE=PASS_WITH_LIMITATIONS'
+          Write-Output ('PRIMARY_EVIDENCE_EXPORT=' + $index.primary_evidence_export)
+          Write-Output ('SEMANTIC_PARSER_RESULT=' + $index.semantic_parser_result)
+          Write-Output ('ROOT_MANIFEST_FILES_VERIFIED=' + $index.root_manifest_files_verified)
+          Write-Output ('HOSTED_REPORT_SHA256_MATCH=' + $index.hosted_report_sha256_match)
+          Write-Output ('COMPACT_ARTIFACT_ID=' + $env:COMPACT_ARTIFACT_ID)
+          Write-Output ('COMPACT_ARTIFACT_SHA256=' + $env:COMPACT_ARTIFACT_DIGEST)
