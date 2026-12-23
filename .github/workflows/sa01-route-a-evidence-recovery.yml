@@ -1,0 +1,116 @@
+name: SA-01 Route A evidence recovery 22
+
+on:
+  push:
+    branches:
+      - sa01/route-a-evidence-recovery-22
+    paths:
+      - .github/workflows/sa01-route-a-evidence-recovery.yml
+      - .github/scripts/sa01-route-a-evidence-recovery.ps1
+      - tests/sa01-route-a-evidence-recovery-fixtures.ps1
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: sa01-route-a-evidence-recovery-22-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout pinned validation source
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run evidence recovery archive fixtures
+        id: fixtures
+        if: steps.checkout.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoLogo -NoProfile -File 'tests/sa01-route-a-evidence-recovery-fixtures.ps1'
+          $code = $LASTEXITCODE
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('fixtures_exit=' + $code)
+          if ($code -ne 0) { throw ('Evidence recovery fixture suite failed with exit code ' + $code) }
+
+      - name: Recover the pinned Route A source evidence artifact
+        id: source
+        if: steps.fixtures.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51293923938
+          artifact-ids: 17645143989
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-route-a-evidence-recovery-22\source
+
+      - name: Verify source ZIP, manifest, and recover compact primary evidence
+        id: recover
+        if: always() && steps.checkout.outcome == 'success'
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.source.outputs.download-path }}
+          DOWNLOAD_OUTCOME: ${{ steps.source.outcome }}
+          OUTPUT_DIRECTORY: ${{ runner.temp }}\sa01-route-a-evidence-recovery-22\compact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactPath = $env:DOWNLOAD_PATH
+          if ([string]::IsNullOrWhiteSpace($artifactPath)) { $artifactPath = Join-Path $env:RUNNER_TEMP 'sa01-route-a-evidence-recovery-22\source-missing' }
+          Write-Output ('SOURCE_DOWNLOAD_OUTCOME=' + $env:DOWNLOAD_OUTCOME)
+          & pwsh -NoLogo -NoProfile -File '.github/scripts/sa01-route-a-evidence-recovery.ps1' -ArtifactPath $artifactPath -OutputDirectory $env:OUTPUT_DIRECTORY
+          $code = $LASTEXITCODE
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('recovery_exit=' + $code)
+          if ($code -ne 0) { throw ('Pinned source artifact recovery failed with exit code ' + $code) }
+
+      - name: Upload compact primary evidence and recovery report
+        id: upload
+        if: always() && steps.checkout.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-route-a-evidence-recovery-22-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-route-a-evidence-recovery-22\compact
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 90
+
+      - name: Record recovery artifact identity and enforce verification gates
+        if: always()
+        shell: pwsh
+        env:
+          RECOVERY_RESULT: ${{ steps.recover.outputs.result }}
+          MANIFEST_RESULT: ${{ steps.recover.outputs.manifest_result }}
+          ARCHIVE_RESULT: ${{ steps.recover.outputs.archive_verification }}
+          FIXTURES_EXIT: ${{ steps.fixtures.outputs.fixtures_exit }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $summary = @(
+            '# SA-01 Route A evidence recovery 22'
+            ''
+            ('RUN_ID: ' + $env:GITHUB_RUN_ID)
+            ('COMMIT_SHA: ' + $env:GITHUB_SHA)
+            ('FIXTURE_TESTS_EXIT: ' + $env:FIXTURES_EXIT)
+            ('ARCHIVE_VERIFICATION: ' + $env:ARCHIVE_RESULT)
+            ('MANIFEST_VERIFICATION: ' + $env:MANIFEST_RESULT)
+            ('RECOVERY_RESULT: ' + $env:RECOVERY_RESULT)
+            ('COMPACT_EVIDENCE_ARTIFACT_ID: ' + $env:COMPACT_ARTIFACT_ID)
+            ('UPLOAD_OUTCOME: ' + $env:UPLOAD_OUTCOME)
+            ('SOURCE_ARTIFACT: https://github.com/vitjons-ux/sa01-public-trust-verification/actions/runs/51293923938/artifacts/17645143989')
+          )
+          [IO.File]::WriteAllLines($env:GITHUB_STEP_SUMMARY, $summary, [Text.UTF8Encoding]::new($false))
+          foreach ($line in $summary) { Write-Output $line }
+          if ($env:FIXTURES_EXIT -cne '0') { throw 'Evidence recovery fixture suite did not pass' }
+          if ($env:ARCHIVE_RESULT -cne 'PASS') { throw 'Pinned source archive verification did not pass' }
+          if ($env:MANIFEST_RESULT -cne 'PASS') { throw 'Full source manifest verification did not pass' }
+          if ($env:RECOVERY_RESULT -cne 'PASS') { throw 'Evidence recovery did not complete' }
+          if ($env:UPLOAD_OUTCOME -cne 'success' -or $env:COMPACT_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Compact evidence artifact was not finalized' }
