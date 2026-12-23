@@ -108,8 +108,21 @@ function Get-MsrcCurrentRelease {
   if($current.Count -ne 1){throw 'MSRC current-month release is missing or ambiguous'}
   if([string]$current[0].CurrentReleaseDate -cin @('1753-01-01T00:00:00Z','1601-01-01T00:00:00Z')){throw 'MSRC selected current-month release has an uninitialized CurrentReleaseDate sentinel'}
   $dated=@($Records|Where-Object{[string]$_.CurrentReleaseDate -cnotin @('1753-01-01T00:00:00Z','1601-01-01T00:00:00Z')}|ForEach-Object{[pscustomobject]@{ID=[string]$_.ID;Date=[DateTimeOffset]::Parse([string]$_.CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture)}})
-  if($dated.Count -eq 0){throw 'MSRC complete metadata set has no dated revisions'};$latestDate=($dated|Measure-Object -Property Date -Maximum).Maximum;$latest=@($dated|Where-Object{$_.Date -eq $latestDate})
-  if($latest.Count -ne 1 -or $latest[0].ID -cne $CurrentMonth){throw 'MSRC current-month release is not the unique latest published revision in the complete metadata set'}
+  if($dated.Count -eq 0){throw 'MSRC complete metadata set has no dated revisions'}
+  $currentMonthDate=[DateTime]::ParseExact($CurrentMonth,'yyyy-MMM',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None)
+  $latestDate=($dated|Measure-Object -Property Date -Maximum).Maximum
+  $currentDate=[DateTimeOffset]::Parse([string]$current[0].CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture)
+  if($currentDate -ne $latestDate){throw 'MSRC current-month release is older than the latest published metadata revision'}
+  $laterMonthRecords=[Collections.Generic.List[string]]::new()
+  foreach($row in $dated){
+    $revisionId=[string]$row.ID;$yearFirst=[regex]::Match($revisionId,'^(?<year>\d{4})-(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:-[A-Z])?$');$monthFirst=[regex]::Match($revisionId,'^(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(?<year>\d{4})$')
+    if($yearFirst.Success){$rowMonthText=$yearFirst.Groups['year'].Value+'-'+$yearFirst.Groups['month'].Value;$rowMonthDate=[DateTime]::ParseExact($rowMonthText,'yyyy-MMM',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None)}
+    elseif($monthFirst.Success){$rowMonthText=$monthFirst.Groups['month'].Value+'-'+$monthFirst.Groups['year'].Value;$rowMonthDate=[DateTime]::ParseExact($rowMonthText,'MMM-yyyy',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None)}
+    else{if($row.Date -ge $currentDate){throw ('MSRC revision ID has unknown month ordering at or after the current release: '+$revisionId)};continue}
+    if($rowMonthDate -gt $currentMonthDate){$laterMonthRecords.Add([string]$row.ID)|Out-Null}
+    if($rowMonthDate -eq $currentMonthDate -and $revisionId -cne $CurrentMonth -and $row.Date -ge $currentDate){throw ('MSRC has an ambiguous current-month revision at or after the selected record: '+$revisionId)}
+  }
+  if($laterMonthRecords.Count -gt 0){throw ('MSRC metadata contains later published monthly revisions: '+(@($laterMonthRecords|Sort-Object -Unique)-join ','))}
   return $current[0]
 }
 
