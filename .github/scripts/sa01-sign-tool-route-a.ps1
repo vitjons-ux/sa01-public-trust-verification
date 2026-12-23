@@ -1,5 +1,95 @@
 Set-StrictMode -Version Latest
 
+function Get-Sa01MsrcControlledFields {
+  @('ID','Alias','DocumentTitle','Severity','InitialReleaseDate','CurrentReleaseDate','CvrfUrl')
+}
+
+function Get-Sa01MsrcMonthlyOrdinal([string]$Id) {
+  $m=[regex]::Match($Id,'^(?<year>\d{4})-(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:-[A-Z])?$',[Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if($m.Success){$year=[int]$m.Groups['year'].Value;$month=$m.Groups['month'].Value}
+  else{$m=[regex]::Match($Id,'^(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(?<year>\d{4})$',[Text.RegularExpressions.RegexOptions]::IgnoreCase);if(-not $m.Success){throw ('unrecognized MSRC monthly release ID: '+$Id)};$year=[int]$m.Groups['year'].Value;$month=$m.Groups['month'].Value}
+  $month=$month.Substring(0,1).ToUpperInvariant()+$month.Substring(1).ToLowerInvariant();$monthIndex=[Array]::IndexOf(@('Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'),$month);if($monthIndex -lt 0){throw ('unrecognized MSRC month: '+$Id)};$year*100+($monthIndex+1)
+}
+
+function Get-Sa01MsrcRecordMap {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][object[]]$Records,[Parameter(Mandatory=$true)][string]$Label)
+  if($null -eq $Records -or @($Records).Count -lt 1){throw ($Label+' MSRC metadata is empty')}
+  $map=@{};$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach($record in $Records){
+    if($null -eq $record){throw ($Label+' MSRC metadata contains null row')}
+    $id=[string]$record.ID;if(-not $id -or -not $seen.Add($id)){throw ($Label+' MSRC metadata has missing or duplicate ID')}
+    $null=Get-Sa01MsrcMonthlyOrdinal $id
+    foreach($field in @(Get-Sa01MsrcControlledFields)){if($null -eq $record.PSObject.Properties[$field]){throw ($Label+' MSRC row '+$id+' misses '+$field)}}
+    foreach($field in @('ID','Alias','DocumentTitle','CvrfUrl')){if($record.$field -isnot [string]){throw ($Label+' MSRC row '+$id+' has invalid type for '+$field)}}
+    if($null -ne $record.Severity -and $record.Severity -isnot [string]){throw ($Label+' MSRC row '+$id+' has invalid type for Severity')}
+    if($record.InitialReleaseDate -isnot [string] -or $record.CurrentReleaseDate -isnot [string]){throw ($Label+' MSRC dates must remain raw strings for '+$id)}
+    foreach($field in @('InitialReleaseDate','CurrentReleaseDate')){$date=[DateTimeOffset]::MinValue;$value=[string]$record.$field;if($value -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$' -or -not[DateTimeOffset]::TryParse($value,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$date) -or $date.Offset -ne [TimeSpan]::Zero){throw ($Label+' MSRC row '+$id+' has invalid '+$field)}}
+    $url=$null;if(-not[uri]::TryCreate([string]$record.CvrfUrl,[UriKind]::Absolute,[ref]$url) -or $url.Scheme -cne 'https' -or $url.Host -cne 'api.msrc.microsoft.com' -or $url.UserInfo){throw ($Label+' MSRC row '+$id+' has untrusted CVRF URL')}
+    $map[$id]=$record
+  }
+  return $map
+}
+
+function Get-Sa01MsrcMultiRevisionFingerprint {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][object[]]$Records)
+  $map=Get-Sa01MsrcRecordMap -Records $Records -Label 'fingerprint';$rows=[Collections.Generic.List[object]]::new()
+  foreach($id in @($map.Keys|Sort-Object -CaseSensitive)){$row=$map[$id];$values=[ordered]@{};foreach($field in @(Get-Sa01MsrcControlledFields)){$value=$row.$field;$values[$field]=if($null -eq $value){[ordered]@{kind='NULL'}}else{[ordered]@{kind=$value.GetType().FullName;value=[string]$value}}};$rows.Add($values)|Out-Null}
+  $json=ConvertTo-Json -InputObject @($rows.ToArray()) -Depth 8 -Compress;$bytes=[Text.UTF8Encoding]::new($false).GetBytes($json);[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+function Get-Sa01MsrcMultiRevisionPlan {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory=$true)][object[]]$BaselineRecords,
+    [Parameter(Mandatory=$true)][object[]]$CurrentRecords,
+    [Parameter(Mandatory=$true)][string]$CurrentMonth,
+    [System.Collections.IDictionary]$AcceptedCoverageById=@{}
+  )
+  $baseline=Get-Sa01MsrcRecordMap -Records $BaselineRecords -Label 'baseline'
+  $current=Get-Sa01MsrcRecordMap -Records $CurrentRecords -Label 'current'
+  $currentOrdinal=Get-Sa01MsrcMonthlyOrdinal $CurrentMonth
+  if(-not $current.ContainsKey($CurrentMonth)){throw 'MSRC current-month release ID is absent'}
+  $dispositions=[Collections.Generic.List[object]]::new();$required=[Collections.Generic.List[object]]::new();$counts=[ordered]@{NEW=0;CHANGED=0;UNCHANGED=0;REMOVED=0;AMBIGUOUS=0}
+  foreach($id in @($current.Keys|Sort-Object)){
+    $row=$current[$id];$ordinal=Get-Sa01MsrcMonthlyOrdinal $id
+    if($ordinal -gt $currentOrdinal){throw ('MSRC metadata contains a later monthly ID than the current month: '+$id)}
+    $date=[DateTimeOffset]::Parse([string]$row.CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture)
+    $status='NEW';$changedFields=@()
+    if($baseline.ContainsKey($id)){
+      $diff=[Collections.Generic.List[string]]::new();foreach($field in @(Get-Sa01MsrcControlledFields)){$left=$baseline[$id].$field;$right=$row.$field;$same=($null -eq $left -and $null -eq $right) -or ($null -ne $left -and $null -ne $right -and $left.GetType() -eq $right.GetType() -and [string]$left -ceq [string]$right);if(-not $same){$diff.Add($field)|Out-Null}}
+      if($diff.Count){$status='CHANGED';$changedFields=@($diff.ToArray())}else{$status='UNCHANGED'}
+    }
+    $counts[$status]++
+    $coverageComplete=$false
+    if($status -ceq 'UNCHANGED' -and $AcceptedCoverageById.Contains($id)){
+      $coverage=$AcceptedCoverageById[$id]
+      $coverageComplete=($coverage -is [System.Collections.IDictionary] -and @('WindowsServer2022AMD64','SignToolSDK26100AMD64','RuntimeDependencyClosure'|Where-Object{-not $coverage.Contains($_)}).Count -eq 0 -and [bool]$coverage.WindowsServer2022AMD64 -and [bool]$coverage.SignToolSDK26100AMD64 -and [bool]$coverage.RuntimeDependencyClosure)
+    }
+    $scopeExcluded=([string]$row.DocumentTitle -ceq 'Mariner Release Notes');$scopeReason=if($scopeExcluded){'EXCLUDED_BY_OFFICIAL_MSRC_METADATA_TITLE_MARINER_RELEASE_NOTES_FOR_WINDOWS_AND_SDK_SCOPE'}else{$null}
+    $include=(-not $scopeExcluded) -and ($id -ceq $CurrentMonth -or $status -in @('NEW','CHANGED') -or -not $coverageComplete)
+    $disposition=[pscustomobject]@{id=$id;disposition=$status;changed_fields=$changedFields;current_release_date=[string]$row.CurrentReleaseDate;source_url=[string]$row.CvrfUrl;primary_scope_exclusion=$scopeReason;required_for_assessment=$include;reused_product_scoped_coverage=$coverageComplete}
+    $dispositions.Add($disposition)|Out-Null;if($include){$required.Add($row)|Out-Null}
+  }
+  foreach($id in @($baseline.Keys|Where-Object{-not $current.ContainsKey($_)}|Sort-Object)){$counts.REMOVED++;$dispositions.Add([pscustomobject]@{id=$id;disposition='REMOVED';changed_fields=@();current_release_date=$null;source_url=[string]$baseline[$id].CvrfUrl;primary_scope_exclusion=$null;required_for_assessment=$false;reused_product_scoped_coverage=$false})|Out-Null}
+  $removedCount=[int]$counts.REMOVED;$latestRevisionDate=@($current.Values|ForEach-Object{[DateTimeOffset]::Parse([string]$_.CurrentReleaseDate,[Globalization.CultureInfo]::InvariantCulture)}|Sort-Object -Descending|Select-Object -First 1)[0]
+  $excludedCount=@($dispositions|Where-Object{[string]$_.primary_scope_exclusion}).Count
+  [pscustomobject]@{current_month=$CurrentMonth;baseline_count=$baseline.Count;current_count=$current.Count;counts=$counts;scope_excluded_count=$excludedCount;dispositions=@($dispositions.ToArray());required_records=@($required.ToArray());removed_requires_resolution=($removedCount -gt 0);latest_metadata_revision_date=$latestRevisionDate.ToString('o')}
+}
+
+function Test-Sa01MsrcMultiRevisionStability {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][object[]]$BeforeRecords,[Parameter(Mandatory=$true)][object[]]$AfterRecords)
+  try{
+    $before=Get-Sa01MsrcRecordMap -Records $BeforeRecords -Label 'before';$after=Get-Sa01MsrcRecordMap -Records $AfterRecords -Label 'after'
+    if($before.Count -ne $after.Count){throw 'MSRC record count changed during required CVRF retrieval'}
+    $beforeHash=Get-Sa01MsrcMultiRevisionFingerprint -Records $BeforeRecords;$afterHash=Get-Sa01MsrcMultiRevisionFingerprint -Records $AfterRecords
+    if($beforeHash -cne $afterHash){throw 'MSRC metadata changed during required CVRF retrieval; documents must be re-dispositioned or refetched in the same run'}
+    [pscustomobject]@{Result='PASS';BeforeCount=$before.Count;AfterCount=$after.Count;BeforeFingerprint=$beforeHash;AfterFingerprint=$afterHash;Rationale='complete raw controlled metadata snapshots are byte-semantically identical'}
+  }catch{[pscustomobject]@{Result='BLOCKED';BeforeCount=@($BeforeRecords).Count;AfterCount=@($AfterRecords).Count;BeforeFingerprint=$null;AfterFingerprint=$null;Rationale=$_.Exception.Message}}
+}
+
 function Get-Sa01PeStaticMetadata {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][byte[]]$Bytes)
@@ -52,7 +142,7 @@ function Test-Sa01AdmissionGate {
 function Test-Sa01PhaseAReadiness {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][System.Collections.IDictionary]$Gates)
-  $required=@('artifact_recovery','package_identity','sign_tool_identity','app_local_identity','pe_architecture','manifest_binding','system_dependency_closure','authenticode_v0','windows_os_identity','windows_advisory_coverage','sign_tool_advisory_coverage');$missing=[Collections.Generic.List[string]]::new();foreach($name in $required){if(-not $Gates.Contains($name) -or -not(Test-Sa01AdmissionGate -Gate $Gates[$name])){$missing.Add($name)|Out-Null}};[pscustomobject]@{Ready=($missing.Count -eq 0);Blockers=@($missing.ToArray())}
+  $required=@('artifact_recovery','package_identity','sign_tool_identity','app_local_identity','pe_architecture','manifest_binding','system_dependency_closure','authenticode_v0','windows_os_identity','windows_advisory_coverage','sign_tool_advisory_coverage','runtime_advisory_coverage');$missing=[Collections.Generic.List[string]]::new();foreach($name in $required){if(-not $Gates.Contains($name) -or -not(Test-Sa01AdmissionGate -Gate $Gates[$name])){$missing.Add($name)|Out-Null}};[pscustomobject]@{Ready=($missing.Count -eq 0);Blockers=@($missing.ToArray())}
 }
 
 function Test-Sa01PhaseBReadiness {

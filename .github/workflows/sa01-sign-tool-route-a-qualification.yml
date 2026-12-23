@@ -9,6 +9,7 @@ on:
       - .github/scripts/sa01-sign-tool-route-a.ps1
       - .github/scripts/sa01-sign-tool-route-a-run.ps1
       - tests/sa01-sign-tool-route-a-fixtures.ps1
+      - tests/sa01-multi-revision-replay-fixtures.ps1
 
 permissions:
   actions: read
@@ -77,14 +78,73 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\r7b03
 
+      - name: Recover accepted Run 24 MSRC baseline artifact ZIP
+        id: run24baseline
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50841367635
+          artifact-ids: 17455208832
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\run24-baseline
+
+      - name: Recover prior MSRC tie-case artifact ZIP
+        id: run512788
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51278880472
+          artifact-ids: 17639427156
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\run512788
+
+      - name: Recover prior stale-current-month artifact ZIP
+        id: run512816
+        if: steps.synthetic.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51281678910
+          artifact-ids: 17639803813
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\run512816
+
+      - name: Replay real multi-revision MSRC historical artifacts
+        id: historicalreplay
+        if: steps.synthetic.outcome == 'success' && steps.run24baseline.outcome == 'success' && steps.run512788.outcome == 'success' && steps.run512816.outcome == 'success'
+        shell: pwsh
+        env:
+          RUN24_PATH: ${{ steps.run24baseline.outputs.download-path }}
+          RUN512788_PATH: ${{ steps.run512788.outputs.download-path }}
+          RUN512816_PATH: ${{ steps.run512816.outputs.download-path }}
+          REPLAY_ROOT: ${{ runner.temp }}\sa01-sign-tool-route-a-historical-replay
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'sa01-msrc-historical-replay.log'
+          & pwsh -NoLogo -NoProfile -File 'tests/sa01-multi-revision-replay-fixtures.ps1' -Run24ArtifactPath $env:RUN24_PATH -Run512788ArtifactPath $env:RUN512788_PATH -Run512816ArtifactPath $env:RUN512816_PATH -EvidenceRoot $env:REPLAY_ROOT *> $log
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath $log
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('replay_exit=' + $code)
+          if ($code -ne 0) { throw ('Historical multi-revision replay failed with exit code ' + $code) }
+
       - name: Execute conditional static admission, bounded diagnostic, and Route A
         id: qualify
-        if: steps.synthetic.outcome == 'success' && steps.r7b03.outcome == 'success'
+        if: steps.synthetic.outcome == 'success' && steps.r7b03.outcome == 'success' && steps.run24baseline.outcome == 'success' && steps.historicalreplay.outcome == 'success'
         continue-on-error: true
         shell: pwsh
         env:
           R7B03_DOWNLOAD_PATH: ${{ steps.r7b03.outputs.download-path }}
           R7B03_DOWNLOAD_OUTCOME: ${{ steps.r7b03.outcome }}
+          RUN24_BASELINE_PATH: ${{ steps.run24baseline.outputs.download-path }}
+          RUN24_BASELINE_OUTCOME: ${{ steps.run24baseline.outcome }}
           SA01_PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
         run: |
           $ErrorActionPreference = 'Stop'
@@ -97,7 +157,9 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           COMMIT_SHA: ${{ github.sha }}
           TESTS_EXIT: ${{ steps.synthetic.outputs.tests_exit }}
+          REPLAY_EXIT: ${{ steps.historicalreplay.outputs.replay_exit }}
           DOWNLOAD_OUTCOME: ${{ steps.r7b03.outcome }}
+          BASELINE_DOWNLOAD_OUTCOME: ${{ steps.run24baseline.outcome }}
           PREFLIGHT_DIR: ${{ runner.temp }}\sa01-sign-tool-route-a-preflight
           EXPORT_ROOT: ${{ runner.temp }}\sa01-sign-tool-route-a-evidence
         run: |
@@ -160,6 +222,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:TESTS_EXIT -cne '0') { throw 'Required SignTool Route A fixture suite did not pass' }
+          if ($env:REPLAY_EXIT -cne '0') { throw 'Required real historical multi-revision replay did not pass' }
           if ($env:DOWNLOAD_OUTCOME -cne 'success') { throw 'Pinned R7-B.03 artifact was not recovered' }
+          if ($env:BASELINE_DOWNLOAD_OUTCOME -cne 'success') { throw 'Accepted Run 24 MSRC baseline artifact was not recovered' }
           if ($env:EVIDENCE_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Consolidated evidence artifact was not created' }
           if ($env:ROUTE_READY -cne 'true') { throw 'One or more mandatory qualification phases remained blocked; see the uploaded evidence artifact and Job Summary' }
