@@ -2,7 +2,11 @@ param(
   [Parameter(Mandatory = $true)][string]$ArtifactPath,
   [Parameter(Mandatory = $true)][string]$OutputDirectory,
   [long]$ExpectedBytes = 591591067,
-  [string]$ExpectedSha256 = '0571f39272bdcdda0c892988b15c0f40493374ca73369a1a62d55a734dad7cc3'
+  [string]$ExpectedSha256 = '0571f39272bdcdda0c892988b15c0f40493374ca73369a1a62d55a734dad7cc3',
+  [string]$ExpectedRootManifestSha256 = '0ec219d4b67c4e93f18a3c33fb9bae518279bebc838112c0f7703e3a558e4c01',
+  [int]$ExpectedRootManifestEntries = 198,
+  [string]$ExpectedNestedManifestSha256 = 'b9ae52942eeeed4d935eb9c4be257eda6f8ea3b980ee656fe74dd2a2a2d67237',
+  [int]$ExpectedNestedManifestEntries = 53
 )
 
 Set-StrictMode -Version Latest
@@ -102,6 +106,14 @@ function Test-Sa01JsonDuplicateProperties {
   }
 }
 
+function ConvertFrom-Sa01StrictJsonText {
+  param([Parameter(Mandatory = $true)][string]$Text)
+  $document = [Text.Json.JsonDocument]::Parse($Text)
+  try { Test-Sa01JsonDuplicateProperties -Element $document.RootElement }
+  finally { $document.Dispose() }
+  return ConvertFrom-Json -InputObject $Text -AsHashtable -ErrorAction Stop
+}
+
 function Get-Sa01ObjectField {
   param([object]$Object, [Parameter(Mandatory = $true)][string]$Name)
   if ($null -eq $Object) { return $null }
@@ -133,7 +145,7 @@ function Get-Sa01PhaseDisposition {
   $status = [string](Get-Sa01ObjectField -Object $phase -Name 'status')
   if ([string]::IsNullOrWhiteSpace($status)) { $status = 'NOT_PRODUCED' }
   $blockers = [Collections.Generic.List[string]]::new()
-  foreach ($field in @('blockers', 'phase_a_readiness_blockers')) {
+  foreach ($field in @('blockers', 'exact_blockers', 'phase_a_readiness_blockers', 'phase_b_blockers', 'phase_c_blockers', 'failure_reasons', 'errors')) {
     $items = Get-Sa01ObjectField -Object $phase -Name $field
     if ($null -ne $items) {
       foreach ($item in @($items)) {
@@ -141,8 +153,10 @@ function Get-Sa01PhaseDisposition {
       }
     }
   }
-  $reason = Get-Sa01ObjectField -Object $phase -Name 'reason'
-  if ($null -ne $reason -and -not [string]::IsNullOrWhiteSpace([string]$reason)) { $blockers.Add((Get-Sa01RecoverySafeText -Text ([string]$reason))) | Out-Null }
+  foreach ($field in @('reason', 'failure_message', 'failure_category', 'failure')) {
+    $reason = Get-Sa01ObjectField -Object $phase -Name $field
+    if ($null -ne $reason -and -not [string]::IsNullOrWhiteSpace([string]$reason)) { $blockers.Add((Get-Sa01RecoverySafeText -Text ($field + ': ' + [string]$reason))) | Out-Null }
+  }
   return [ordered]@{ result = $status; ready = Get-Sa01ObjectField -Object $phase -Name 'ready'; exact_blockers = @($blockers.ToArray() | Select-Object -Unique) }
 }
 
@@ -192,7 +206,7 @@ function New-Sa01RecoveryManifest {
 
 function Invoke-Sa01EvidenceRecovery {
   [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Destination, [long]$ExpectedLength, [string]$ExpectedDigest)
+  param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Destination, [long]$ExpectedLength, [string]$ExpectedDigest, [string]$ExpectedRootManifestSha256 = '', [int]$ExpectedRootManifestEntries = 0, [string]$ExpectedNestedManifestSha256 = '', [int]$ExpectedNestedManifestEntries = 0)
   $out = [ordered]@{
     result = 'BLOCKED'
     source_run_id = 51293923938
@@ -208,6 +222,24 @@ function Invoke-Sa01EvidenceRecovery {
     manifest_sha256 = $null
     manifest_entries = $null
     manifest_files_verified = 0
+    root_manifest_coverage = 'NOT_VERIFIED'
+    root_manifest_files_verified = 0
+    nested_manifest_path = 'evidence/input-run24-baseline/evidence/SHA256SUMS'
+    nested_manifest_sha256 = $null
+    nested_manifest_sha256_match = 'NOT_VERIFIED'
+    nested_manifest_entries = $null
+    nested_manifest_files_verified = 0
+    root_uncovered_payload_count = 0
+    reconciled_payload_coverage = 'BLOCKED'
+    unaccounted_payload_count = $null
+    source_summary_sha256 = 'NOT_PRODUCED'
+    phase_a = [ordered]@{ result = 'NOT_ASSESSED'; exact_blockers = @('Archive and manifest gates have not completed') }
+    phase_b = [ordered]@{ result = 'NOT_ASSESSED'; exact_blockers = @('Archive and manifest gates have not completed') }
+    phase_c = [ordered]@{ result = 'NOT_ASSESSED'; exact_blockers = @('Archive and manifest gates have not completed') }
+    phase_a_readiness_gates = [ordered]@{ result = 'NOT_RECOVERED' }
+    msrc_coverage = [ordered]@{ result = 'NOT_RECOVERED' }
+    sdk_advisory_coverage = [ordered]@{ result = 'NOT_RECOVERED' }
+    system_dependency_closure = [ordered]@{ result = 'NOT_RECOVERED' }
     recovered_files = @()
     missing_expected_files = @()
     failure = $null
@@ -262,12 +294,14 @@ function Invoke-Sa01EvidenceRecovery {
         }
       }
       if ($null -eq $manifestEntry) { throw 'exact root SHA256SUMS manifest is absent' }
+      $out.archive_verification = 'PASS'
       $out.manifest_bytes = [long]$manifestEntry.Length
       $manifestHashStream = $manifestEntry.Open()
       try { $out.manifest_sha256 = Get-Sa01StreamSha256 -Stream $manifestHashStream }
       finally { $manifestHashStream.Dispose() }
       $manifestRecords = @(Read-Sa01ZipManifest -Entry $manifestEntry)
       $out.manifest_entries = $manifestRecords.Count
+      if (-not [string]::IsNullOrWhiteSpace($ExpectedRootManifestSha256) -and $out.manifest_sha256 -cne $ExpectedRootManifestSha256) { throw 'root manifest SHA-256 does not match the authorized pin' }
       $listed = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
       foreach ($record in $manifestRecords) {
         if (-not $entries.ContainsKey([string]$record.Path)) { throw ('manifest references a missing archive entry: ' + [string]$record.Path) }
@@ -275,11 +309,28 @@ function Invoke-Sa01EvidenceRecovery {
         if ($entry.FullName -cne [string]$record.Path) { throw 'manifest path case does not exactly match the archive entry' }
         if (-not $listed.TryAdd([string]$record.Path, $record)) { throw 'manifest has duplicate or case-colliding paths' }
       }
+      $rootUncovered = [Collections.Generic.List[string]]::new()
       foreach ($name in $entries.Keys) {
         if ($name -ceq 'SHA256SUMS') { continue }
-        if (-not $listed.ContainsKey($name)) { throw ('archive payload is not covered by the root manifest: ' + $name) }
+        if (-not $listed.ContainsKey($name)) { $rootUncovered.Add($name) | Out-Null }
       }
-      if (($listed.Count + 1) -ne $entries.Count) { throw 'root manifest does not completely cover archive payload' }
+      if ($ExpectedRootManifestEntries -gt 0 -and $manifestRecords.Count -ne $ExpectedRootManifestEntries) { throw 'root manifest entry count does not match the authorized pin' }
+      $out.root_uncovered_payload_count = $rootUncovered.Count
+      $out.root_manifest_coverage = if ($rootUncovered.Count -eq 0) { 'COMPLETE' } else { 'INCOMPLETE' }
+      $nestedPath = 'evidence/input-run24-baseline/evidence/SHA256SUMS'
+      $nestedManifestEntry = $null
+      if ($entries.ContainsKey($nestedPath)) { $nestedManifestEntry = $entries[$nestedPath] }
+      if ($rootUncovered.Count -gt 0) {
+        if ($rootUncovered.Count -ne 1 -or $rootUncovered[0] -cne $nestedPath) { throw ('root manifest has unexpected uncovered archive payload: ' + ($rootUncovered -join ', ')) }
+        if ($null -eq $nestedManifestEntry) { throw 'the sole root-uncovered path is not the expected Run 24 nested manifest' }
+      }
+      if ($null -ne $nestedManifestEntry) {
+        $nestedStream = $nestedManifestEntry.Open()
+        try { $out.nested_manifest_sha256 = Get-Sa01StreamSha256 -Stream $nestedStream }
+        finally { $nestedStream.Dispose() }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedNestedManifestSha256) -and $out.nested_manifest_sha256 -cne $ExpectedNestedManifestSha256) { $out.nested_manifest_sha256_match = 'NO'; throw 'Run 24 nested manifest SHA-256 does not match the authorized pin' }
+        $out.nested_manifest_sha256_match = if ([string]::IsNullOrWhiteSpace($ExpectedNestedManifestSha256)) { 'UNPINNED' } else { 'YES' }
+      } elseif ($rootUncovered.Count -gt 0) { throw 'Run 24 nested manifest is missing' }
 
       $expectedPaths = @(
         'SUMMARY.md',
@@ -291,23 +342,82 @@ function Invoke-Sa01EvidenceRecovery {
         'evidence/phase-c-route-a.json',
         'evidence/static-module-closure.json'
       )
+      $verifiedHashes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $nestedRecords = @()
+      $nestedListed = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+      if ($null -ne $nestedManifestEntry) {
+        $nestedRecords = @(Read-Sa01ZipManifest -Entry $nestedManifestEntry)
+        $out.nested_manifest_entries = $nestedRecords.Count
+        if ($ExpectedNestedManifestEntries -gt 0 -and $nestedRecords.Count -ne $ExpectedNestedManifestEntries) { throw 'Run 24 nested manifest entry count does not match the authorized pin' }
+        foreach ($record in $nestedRecords) {
+          $relative = [string]$record.Path
+          if (-not $relative.StartsWith('evidence/', [StringComparison]::Ordinal)) { throw ('Run 24 nested manifest path is outside its pinned evidence root: ' + $relative) }
+          $archivePath = 'evidence/input-run24-baseline/' + $relative
+          Assert-Sa01ArchivePath -Path $archivePath
+          if (-not $entries.ContainsKey($archivePath)) { throw ('Run 24 nested manifest references a missing archive payload: ' + $archivePath) }
+          if (-not $nestedListed.TryAdd($archivePath, $record)) { throw ('Run 24 nested manifest has duplicate or ambiguous paths: ' + $archivePath) }
+          if ($listed.ContainsKey($archivePath) -and [string]$listed[$archivePath].Sha256 -cne [string]$record.Sha256) { throw ('conflicting root and Run 24 nested manifest SHA-256 values: ' + $archivePath) }
+        }
+      }
+      if ($null -ne $nestedManifestEntry) {
+        foreach ($archivePath in $nestedListed.Keys) {
+          $record = $nestedListed[$archivePath]
+          if ($verifiedHashes.ContainsKey($archivePath)) { $actualHash = $verifiedHashes[$archivePath] }
+          else {
+            $entry = $entries[$archivePath]
+            $hashStream = $entry.Open()
+            try { $actualHash = Get-Sa01StreamSha256 -Stream $hashStream }
+            finally { $hashStream.Dispose() }
+            $verifiedHashes[$archivePath] = $actualHash
+          }
+          if ($actualHash -cne [string]$record.Sha256) { throw ('Run 24 nested manifest SHA-256 mismatch for ' + $archivePath) }
+          $out.nested_manifest_files_verified++
+        }
+      }
+      foreach ($record in $manifestRecords) {
+        $archivePath = [string]$record.Path
+        if ($verifiedHashes.ContainsKey($archivePath)) { $actualHash = $verifiedHashes[$archivePath] }
+        else {
+          $entry = $entries[$archivePath]
+          $hashStream = $entry.Open()
+          try { $actualHash = Get-Sa01StreamSha256 -Stream $hashStream }
+          finally { $hashStream.Dispose() }
+          $verifiedHashes[$archivePath] = $actualHash
+        }
+        if ($actualHash -cne [string]$record.Sha256) { throw ('root manifest SHA-256 mismatch for ' + $archivePath) }
+        $out.root_manifest_files_verified++
+        $out.manifest_files_verified++
+      }
+      $coverageNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($name in $listed.Keys) { $coverageNames.Add($name) | Out-Null }
+      foreach ($name in $nestedListed.Keys) { $coverageNames.Add($name) | Out-Null }
+      if ($null -ne $nestedManifestEntry -and $out.nested_manifest_sha256_match -eq 'YES') { $coverageNames.Add($nestedPath) | Out-Null }
+      $unaccounted = [Collections.Generic.List[string]]::new()
+      foreach ($name in $entries.Keys) { if ($name -cne 'SHA256SUMS' -and -not $coverageNames.Contains($name)) { $unaccounted.Add($name) | Out-Null } }
+      $out.unaccounted_payload_count = $unaccounted.Count
+      if ($unaccounted.Count -gt 0) { throw ('archive has payload not covered by verified manifests: ' + ($unaccounted -join ', ')) }
+      if ($rootUncovered.Count -gt 0) {
+        if ($out.nested_manifest_sha256_match -cne 'YES' -or $out.nested_manifest_files_verified -ne $ExpectedNestedManifestEntries) { throw 'nested manifest reconciliation is incomplete' }
+        $out.reconciled_payload_coverage = 'PASS_WITH_LIMITATIONS'
+      } else { $out.reconciled_payload_coverage = 'PASS' }
+
       $manifestStream = $manifestEntry.Open()
       try {
         $manifestMemory = [IO.MemoryStream]::new()
         try { $manifestStream.CopyTo($manifestMemory); $selectedBytes['SHA256SUMS'] = $manifestMemory.ToArray() }
         finally { $manifestMemory.Dispose() }
       } finally { $manifestStream.Dispose() }
+      if ($null -ne $nestedManifestEntry) {
+        $nestedManifestStream = $nestedManifestEntry.Open()
+        try { $nestedManifestMemory = [IO.MemoryStream]::new(); try { $nestedManifestStream.CopyTo($nestedManifestMemory); $selectedBytes[$nestedPath] = $nestedManifestMemory.ToArray() } finally { $nestedManifestMemory.Dispose() } }
+        finally { $nestedManifestStream.Dispose() }
+      }
       foreach ($record in $manifestRecords) {
         $name = [string]$record.Path
-        $isSelected = ($expectedPaths -ccontains $name) -or ($name.StartsWith('evidence/', [StringComparison]::Ordinal) -and $name.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) -and [long]$entries[$name].Length -le 10000000L)
+        $isSelected = $expectedPaths -ccontains $name
         if (-not $isSelected) { continue }
         $sourceEntry = $entries[$name]
-        $stream = $sourceEntry.Open()
-        try {
-          $actualHash = Get-Sa01StreamSha256 -Stream $stream
-        } finally { $stream.Dispose() }
-        if ($actualHash -cne [string]$record.Sha256) { throw ('manifest SHA-256 mismatch for ' + $name) }
-        $out.manifest_files_verified++
+        $actualHash = $verifiedHashes[$name]
         if ([long]$sourceEntry.Length -gt 10000000L) { throw ('selected evidence file exceeds the 10 MB limit: ' + $name) }
         $capture = $sourceEntry.Open()
         try {
@@ -318,19 +428,9 @@ function Invoke-Sa01EvidenceRecovery {
         $out.recovered_files += [ordered]@{ path = $name; bytes = [long]$sourceEntry.Length; sha256 = $actualHash }
       }
       $out.recovered_files += [ordered]@{ path = 'SHA256SUMS'; bytes = [long]$out.manifest_bytes; sha256 = [string]$out.manifest_sha256; role = 'root manifest; excludes itself' }
-      foreach ($record in $manifestRecords) {
-        $name = [string]$record.Path
-        if ($out.recovered_files.path -ccontains $name) { continue }
-        $entry = $entries[$name]
-        $stream = $entry.Open()
-        try { $actualHash = Get-Sa01StreamSha256 -Stream $stream }
-        finally { $stream.Dispose() }
-        if ($actualHash -cne [string]$record.Sha256) { throw ('manifest SHA-256 mismatch for ' + $name) }
-        $out.manifest_files_verified++
-      }
-      if ($out.manifest_files_verified -ne $manifestRecords.Count) { throw 'manifest payload verification count mismatch' }
-      $out.manifest_result = 'PASS'
-      $out.archive_verification = 'PASS'
+      if ($null -ne $nestedManifestEntry) { $out.recovered_files += [ordered]@{ path = $nestedPath; bytes = [long]$nestedManifestEntry.Length; sha256 = [string]$out.nested_manifest_sha256; role = 'Run 24 nested manifest; separately pinned' } }
+      if ($out.manifest_files_verified -ne $manifestRecords.Count -or ($null -ne $nestedManifestEntry -and $out.nested_manifest_files_verified -ne $nestedRecords.Count)) { throw 'manifest payload verification count mismatch' }
+      $out.manifest_result = if ($out.reconciled_payload_coverage -eq 'PASS_WITH_LIMITATIONS') { 'PASS_WITH_LIMITATIONS' } else { 'PASS' }
     } finally { $zip.Dispose() }
 
     foreach ($name in @($selectedBytes.Keys | Sort-Object)) {
@@ -349,20 +449,18 @@ function Invoke-Sa01EvidenceRecovery {
     if (Test-Path -LiteralPath $finalPath -PathType Leaf) {
       $jsonBytes = [IO.File]::ReadAllBytes($finalPath)
       $jsonText = [Text.UTF8Encoding]::new($false, $true).GetString($jsonBytes)
-      $jsonDocument = [Text.Json.JsonDocument]::Parse($jsonText)
-      try { Test-Sa01JsonDuplicateProperties -Element $jsonDocument.RootElement } finally { $jsonDocument.Dispose() }
-      $result = ConvertFrom-Json -InputObject $jsonText -AsHashtable -ErrorAction Stop
+      $result = ConvertFrom-Sa01StrictJsonText -Text $jsonText
     } elseif (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/qualification-result.json') -PathType Leaf) {
       $fallbackText = [IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/qualification-result.json'), [Text.UTF8Encoding]::new($false, $true))
-      $fallbackDocument = [Text.Json.JsonDocument]::Parse($fallbackText)
-      try { Test-Sa01JsonDuplicateProperties -Element $fallbackDocument.RootElement } finally { $fallbackDocument.Dispose() }
-      $result = ConvertFrom-Json -InputObject $fallbackText -AsHashtable -ErrorAction Stop
+      $result = ConvertFrom-Sa01StrictJsonText -Text $fallbackText
     }
-    $phaseA = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-a-static-admission.json')) { ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-a-static-admission.json'), [Text.UTF8Encoding]::new($false, $true))) -AsHashtable } else { $null }) -Name 'phase_a'
-    $phaseB = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-b-diagnostic.json')) { ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-b-diagnostic.json'), [Text.UTF8Encoding]::new($false, $true))) -AsHashtable } else { $null }) -Name 'phase_b'
-    $phaseC = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-c-route-a.json')) { ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-c-route-a.json'), [Text.UTF8Encoding]::new($false, $true))) -AsHashtable } else { $null }) -Name 'phase_c'
+    $phaseA = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-a-static-admission.json')) { ConvertFrom-Sa01StrictJsonText -Text ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-a-static-admission.json'), [Text.UTF8Encoding]::new($false, $true))) } else { $null }) -Name 'phase_a'
+    $phaseB = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-b-diagnostic.json')) { ConvertFrom-Sa01StrictJsonText -Text ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-b-diagnostic.json'), [Text.UTF8Encoding]::new($false, $true))) } else { $null }) -Name 'phase_b'
+    $phaseC = Get-Sa01PhaseDisposition -Result $result -Fallback $(if (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-c-route-a.json')) { ConvertFrom-Sa01StrictJsonText -Text ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-c-route-a.json'), [Text.UTF8Encoding]::new($false, $true))) } else { $null }) -Name 'phase_c'
     $phaseAObject = Get-Sa01ObjectField -Object $result -Name 'phase_a'
-    if ($null -eq $phaseAObject -and (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-a-static-admission.json'))) { $phaseAObject = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-a-static-admission.json'), [Text.UTF8Encoding]::new($false, $true))) -AsHashtable }
+    if ($null -eq $phaseAObject -and (Test-Path -LiteralPath (Join-Path $Destination 'original/evidence/phase-a-static-admission.json'))) { $phaseAObject = ConvertFrom-Sa01StrictJsonText -Text ([IO.File]::ReadAllText((Join-Path $Destination 'original/evidence/phase-a-static-admission.json'), [Text.UTF8Encoding]::new($false, $true))) }
+    $readinessPath = Join-Path $Destination 'original/evidence/phase-a-readiness-gates.json'
+    $readinessGates = if (Test-Path -LiteralPath $readinessPath -PathType Leaf) { ConvertFrom-Sa01StrictJsonText -Text ([IO.File]::ReadAllText($readinessPath, [Text.UTF8Encoding]::new($false, $true))) } else { [ordered]@{ result = 'NOT_PRODUCED' } }
     $msrc = Get-Sa01MsrcSummary -PhaseA $phaseAObject
     $systemClosure = [ordered]@{
       result = Get-Sa01ObjectField -Object $phaseAObject -Name 'system_dependency_closure'
@@ -389,8 +487,19 @@ function Invoke-Sa01EvidenceRecovery {
       source_manifest_sha256 = $out.manifest_sha256
       source_manifest_entries = $out.manifest_entries
       source_manifest_files_verified = $out.manifest_files_verified
+      root_manifest_coverage = $out.root_manifest_coverage
+      root_manifest_files_verified = $out.root_manifest_files_verified
+      root_uncovered_payload_count = $out.root_uncovered_payload_count
+      nested_manifest_path = $out.nested_manifest_path
+      nested_manifest_sha256 = $out.nested_manifest_sha256
+      nested_manifest_sha256_match = $out.nested_manifest_sha256_match
+      nested_manifest_entries = $out.nested_manifest_entries
+      nested_manifest_files_verified = $out.nested_manifest_files_verified
+      unaccounted_payload_count = $out.unaccounted_payload_count
+      reconciled_payload_coverage = $out.reconciled_payload_coverage
       source_summary_sha256 = if ($selectedBytes.Contains('SUMMARY.md')) { (Get-FileHash -LiteralPath (Join-Path $Destination 'original/SUMMARY.md') -Algorithm SHA256).Hash.ToLowerInvariant() } else { 'NOT_PRODUCED' }
       phase_a = $phaseA
+      phase_a_readiness_gates = $readinessGates
       phase_b = $phaseB
       phase_c = $phaseC
       msrc_coverage = $msrc
@@ -400,10 +509,11 @@ function Invoke-Sa01EvidenceRecovery {
       production_authorization = 'NOT_GRANTED'
       overall_route_a = if ($phaseC.result -eq 'PASS_WITH_LIMITATIONS') { 'PASS_WITH_LIMITATIONS' } else { 'BLOCKED' }
     }
-    $out.result = 'PASS'
+    $out.result = if ($out.reconciled_payload_coverage -eq 'PASS_WITH_LIMITATIONS') { 'PASS_WITH_LIMITATIONS' } else { 'PASS' }
     $out.phase_a = $phaseA
     $out.phase_b = $phaseB
     $out.phase_c = $phaseC
+    $out.phase_a_readiness_gates = $readinessGates
     $out.msrc_coverage = $msrc
     $out.sdk_advisory_coverage = $disposition.sdk_advisory_coverage
     $out.system_dependency_closure = $systemClosure
@@ -422,6 +532,13 @@ function Invoke-Sa01EvidenceRecovery {
     $report.Add(('ARCHIVE_VERIFICATION=' + $out.archive_verification)) | Out-Null
     $report.Add(('MANIFEST_VERIFICATION=' + $out.manifest_result)) | Out-Null
     $report.Add(('SOURCE_MANIFEST_SHA256=' + $out.manifest_sha256)) | Out-Null
+    $report.Add(('ROOT_MANIFEST_COVERAGE=' + $out.root_manifest_coverage)) | Out-Null
+    $report.Add(('ROOT_MANIFEST_FILES_VERIFIED=' + $out.root_manifest_files_verified)) | Out-Null
+    $report.Add(('NESTED_MANIFEST_SHA256_MATCH=' + $out.nested_manifest_sha256_match)) | Out-Null
+    $report.Add(('NESTED_MANIFEST_FILES_VERIFIED=' + $out.nested_manifest_files_verified)) | Out-Null
+    $report.Add(('UNACCOUNTED_PAYLOAD_COUNT=' + $out.unaccounted_payload_count)) | Out-Null
+    $report.Add(('RECONCILED_PAYLOAD_COVERAGE=' + $out.reconciled_payload_coverage)) | Out-Null
+    $report.Add(('PHASE_A_READINESS_GATES=' + (ConvertTo-Json -InputObject $readinessGates -Compress -Depth 12))) | Out-Null
     foreach ($phaseName in @('phase_a', 'phase_b', 'phase_c')) {
       $phase = $disposition[$phaseName]
       $report.Add('') | Out-Null
@@ -457,12 +574,13 @@ function Invoke-Sa01EvidenceRecovery {
 
 if ($MyInvocation.InvocationName -cne '.') {
   $resolvedOutput = [IO.Path]::GetFullPath($OutputDirectory)
-  $result = Invoke-Sa01EvidenceRecovery -Path $ArtifactPath -Destination $resolvedOutput -ExpectedLength $ExpectedBytes -ExpectedDigest $ExpectedSha256
-  foreach ($field in @('result', 'archive_verification', 'manifest_result', 'source_archive_bytes', 'source_archive_sha256', 'manifest_sha256', 'manifest_entries', 'manifest_files_verified', 'source_summary_sha256', 'compact_manifest_sha256', 'compact_manifest_files')) {
+  $result = Invoke-Sa01EvidenceRecovery -Path $ArtifactPath -Destination $resolvedOutput -ExpectedLength $ExpectedBytes -ExpectedDigest $ExpectedSha256 -ExpectedRootManifestSha256 $ExpectedRootManifestSha256 -ExpectedRootManifestEntries $ExpectedRootManifestEntries -ExpectedNestedManifestSha256 $ExpectedNestedManifestSha256 -ExpectedNestedManifestEntries $ExpectedNestedManifestEntries
+  foreach ($field in @('result', 'archive_verification', 'manifest_result', 'source_archive_bytes', 'source_archive_sha256', 'manifest_sha256', 'manifest_entries', 'manifest_files_verified', 'root_manifest_coverage', 'root_manifest_files_verified', 'nested_manifest_sha256', 'nested_manifest_sha256_match', 'nested_manifest_entries', 'nested_manifest_files_verified', 'root_uncovered_payload_count', 'unaccounted_payload_count', 'reconciled_payload_coverage', 'source_summary_sha256', 'compact_manifest_sha256', 'compact_manifest_files')) {
     $value = Get-Sa01ObjectField -Object $result -Name $field
-    $label = switch ($field) { 'result' { 'RECOVERY_RESULT' } 'manifest_result' { 'MANIFEST_VERIFICATION' } 'source_summary_sha256' { 'SOURCE_SUMMARY_SHA256' } default { $field.ToUpperInvariant() } }
+    $label = switch ($field) { 'result' { 'RECOVERY_RESULT' } 'manifest_result' { 'MANIFEST_VERIFICATION' } 'source_summary_sha256' { 'SOURCE_REPORT_SHA256' } default { $field.ToUpperInvariant() } }
     Write-Output ($label + '=' + [string]$value)
   }
+  Write-Output ('NESTED_MANIFEST_PATH=' + [string]$result.nested_manifest_path)
   foreach ($phaseName in @('phase_a', 'phase_b', 'phase_c')) {
     $phase = Get-Sa01ObjectField -Object $result -Name $phaseName
     if ($null -eq $phase) { Write-Output ($phaseName.ToUpperInvariant() + '_RESULT=NOT_PRODUCED'); continue }
@@ -473,6 +591,7 @@ if ($MyInvocation.InvocationName -cne '.') {
   Write-Output ('MSRC_COVERAGE=' + (ConvertTo-Json -InputObject (Get-Sa01ObjectField -Object $result -Name 'msrc_coverage') -Compress -Depth 12))
   Write-Output ('SDK_ADVISORY_COVERAGE=' + (ConvertTo-Json -InputObject (Get-Sa01ObjectField -Object $result -Name 'sdk_advisory_coverage') -Compress -Depth 12))
   Write-Output ('SYSTEM_DEPENDENCY_CLOSURE=' + (ConvertTo-Json -InputObject (Get-Sa01ObjectField -Object $result -Name 'system_dependency_closure') -Compress -Depth 12))
+  Write-Output ('PHASE_A_READINESS_GATES=' + (ConvertTo-Json -InputObject (Get-Sa01ObjectField -Object $result -Name 'phase_a_readiness_gates') -Compress -Depth 12))
   Write-Output ('MISSING_EXPECTED_FILES=' + (@(Get-Sa01ObjectField -Object $result -Name 'missing_expected_files') -join ','))
   $phaseAResult = Get-Sa01ObjectField -Object $result -Name 'phase_a'
   $phaseBResult = Get-Sa01ObjectField -Object $result -Name 'phase_b'
@@ -487,12 +606,13 @@ if ($MyInvocation.InvocationName -cne '.') {
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('result=' + [string]$result.result)
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('archive_verification=' + [string]$result.archive_verification)
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('manifest_result=' + [string]$result.manifest_result)
-    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('summary_sha256=' + [string]$result.source_summary_sha256)
+    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('source_report_sha256=' + [string]$result.source_summary_sha256)
+    foreach ($field in @('root_manifest_coverage', 'root_manifest_files_verified', 'nested_manifest_sha256_match', 'nested_manifest_files_verified', 'unaccounted_payload_count', 'reconciled_payload_coverage')) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ($field + '=' + [string](Get-Sa01ObjectField -Object $result -Name $field)) }
     foreach ($phaseName in @('phase_a', 'phase_b', 'phase_c')) {
       $phaseValue = Get-Sa01ObjectField -Object $result -Name $phaseName
       $phaseStatus = if ($phaseValue) { [string]$phaseValue.result } else { 'NOT_PRODUCED' }
       Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ($phaseName + '=' + $phaseStatus)
     }
   }
-  if ([string]$result.result -cne 'PASS' -or [string]$result.manifest_result -cne 'PASS') { exit 1 }
+  if ([string]$result.result -cnotin @('PASS', 'PASS_WITH_LIMITATIONS') -or [string]$result.manifest_result -cnotin @('PASS', 'PASS_WITH_LIMITATIONS') -or [string]$result.reconciled_payload_coverage -cnotin @('PASS', 'PASS_WITH_LIMITATIONS')) { exit 1 }
 }

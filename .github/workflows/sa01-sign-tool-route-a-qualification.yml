@@ -190,10 +190,10 @@ jobs:
             [IO.File]::WriteAllText((Join-Path $env:EXPORT_ROOT 'evidence/qualification-failure.json'), $json + "`n", [Text.UTF8Encoding]::new($false))
             [IO.File]::WriteAllText((Join-Path $env:EXPORT_ROOT 'SUMMARY.md'), ('# SignTool Route A qualification blocked before execution' + "`n`nRUN_ID: " + $env:RUN_ID + "`nCOMMIT_SHA: " + $env:COMMIT_SHA + "`n"), [Text.UTF8Encoding]::new($false))
           }
-          $manifest = Join-Path $env:EXPORT_ROOT 'SHA256SUMS'
+          $manifest = [IO.Path]::GetFullPath((Join-Path $env:EXPORT_ROOT 'SHA256SUMS'))
           if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
             $rows = [Collections.Generic.List[string]]::new()
-            Get-ChildItem -LiteralPath $env:EXPORT_ROOT -File -Recurse -Force | Where-Object { $_.FullName -cne $manifest } | Sort-Object FullName | ForEach-Object {
+            Get-ChildItem -LiteralPath $env:EXPORT_ROOT -File -Recurse -Force | Where-Object { [IO.Path]::GetFullPath($_.FullName) -cne $manifest } | Sort-Object FullName | ForEach-Object {
               $relative = $_.FullName.Substring($env:EXPORT_ROOT.Length).TrimStart('\', '/').Replace('\', '/')
               $rows.Add(((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' + $relative) | Out-Null
             }

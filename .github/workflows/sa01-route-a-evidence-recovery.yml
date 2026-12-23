@@ -89,6 +89,16 @@ jobs:
           RECOVERY_RESULT: ${{ steps.recover.outputs.result }}
           MANIFEST_RESULT: ${{ steps.recover.outputs.manifest_result }}
           ARCHIVE_RESULT: ${{ steps.recover.outputs.archive_verification }}
+          ROOT_MANIFEST_COVERAGE: ${{ steps.recover.outputs.root_manifest_coverage }}
+          ROOT_MANIFEST_FILES: ${{ steps.recover.outputs.root_manifest_files_verified }}
+          NESTED_MANIFEST_MATCH: ${{ steps.recover.outputs.nested_manifest_sha256_match }}
+          NESTED_MANIFEST_FILES: ${{ steps.recover.outputs.nested_manifest_files_verified }}
+          UNACCOUNTED_PAYLOAD: ${{ steps.recover.outputs.unaccounted_payload_count }}
+          RECONCILED_COVERAGE: ${{ steps.recover.outputs.reconciled_payload_coverage }}
+          SOURCE_REPORT_SHA256: ${{ steps.recover.outputs.source_report_sha256 }}
+          PHASE_A: ${{ steps.recover.outputs.phase_a }}
+          PHASE_B: ${{ steps.recover.outputs.phase_b }}
+          PHASE_C: ${{ steps.recover.outputs.phase_c }}
           FIXTURES_EXIT: ${{ steps.fixtures.outputs.fixtures_exit }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
           COMPACT_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
@@ -103,14 +113,28 @@ jobs:
             ('ARCHIVE_VERIFICATION: ' + $env:ARCHIVE_RESULT)
             ('MANIFEST_VERIFICATION: ' + $env:MANIFEST_RESULT)
             ('RECOVERY_RESULT: ' + $env:RECOVERY_RESULT)
+            ('ROOT_MANIFEST_COVERAGE: ' + $env:ROOT_MANIFEST_COVERAGE)
+            ('ROOT_MANIFEST_FILES_VERIFIED: ' + $env:ROOT_MANIFEST_FILES)
+            ('NESTED_MANIFEST_SHA256_MATCH: ' + $env:NESTED_MANIFEST_MATCH)
+            ('NESTED_MANIFEST_FILES_VERIFIED: ' + $env:NESTED_MANIFEST_FILES)
+            ('UNACCOUNTED_PAYLOAD_COUNT: ' + $env:UNACCOUNTED_PAYLOAD)
+            ('RECONCILED_PAYLOAD_COVERAGE: ' + $env:RECONCILED_COVERAGE)
+            ('SOURCE_REPORT_SHA256: ' + $env:SOURCE_REPORT_SHA256)
+            ('PHASE_A_RESULT: ' + $env:PHASE_A)
+            ('PHASE_B_RESULT: ' + $env:PHASE_B)
+            ('PHASE_C_RESULT: ' + $env:PHASE_C)
             ('COMPACT_EVIDENCE_ARTIFACT_ID: ' + $env:COMPACT_ARTIFACT_ID)
             ('UPLOAD_OUTCOME: ' + $env:UPLOAD_OUTCOME)
             ('SOURCE_ARTIFACT: https://github.com/vitjons-ux/sa01-public-trust-verification/actions/runs/51293923938/artifacts/17645143989')
           )
-          [IO.File]::WriteAllLines($env:GITHUB_STEP_SUMMARY, $summary, [Text.UTF8Encoding]::new($false))
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
           foreach ($line in $summary) { Write-Output $line }
           if ($env:FIXTURES_EXIT -cne '0') { throw 'Evidence recovery fixture suite did not pass' }
           if ($env:ARCHIVE_RESULT -cne 'PASS') { throw 'Pinned source archive verification did not pass' }
-          if ($env:MANIFEST_RESULT -cne 'PASS') { throw 'Full source manifest verification did not pass' }
-          if ($env:RECOVERY_RESULT -cne 'PASS') { throw 'Evidence recovery did not complete' }
+          if ($env:ROOT_MANIFEST_COVERAGE -cne 'INCOMPLETE') { throw 'Original root manifest limitation was not preserved' }
+          if ($env:ROOT_MANIFEST_FILES -cne '198') { throw 'Expected root manifest entries were not all verified' }
+          if ($env:NESTED_MANIFEST_MATCH -cne 'YES' -or $env:NESTED_MANIFEST_FILES -cne '53') { throw 'Run 24 nested manifest did not verify all pinned entries' }
+          if ($env:UNACCOUNTED_PAYLOAD -cne '0' -or $env:RECONCILED_COVERAGE -cne 'PASS_WITH_LIMITATIONS') { throw 'Payload coverage reconciliation did not pass with the preserved root limitation' }
+          if ($env:MANIFEST_RESULT -cne 'PASS_WITH_LIMITATIONS' -or $env:RECOVERY_RESULT -cne 'PASS_WITH_LIMITATIONS') { throw 'Evidence recovery did not complete with the expected limitations' }
+          if ($env:SOURCE_REPORT_SHA256 -notmatch '^[a-f0-9]{64}$') { throw 'Original source SUMMARY.md digest was not recorded' }
           if ($env:UPLOAD_OUTCOME -cne 'success' -or $env:COMPACT_ARTIFACT_ID -notmatch '^[0-9]+$') { throw 'Compact evidence artifact was not finalized' }
