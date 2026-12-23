@@ -3,7 +3,7 @@ name: SA-01 SignTool Route A qualification
 on:
   push:
     branches:
-      - sa01/r7-b04-v02
+      - sa01/sign-tool-route-a-qualification
     paths:
       - .github/workflows/sa01-sign-tool-route-a-qualification.yml
       - .github/scripts/sa01-sign-tool-route-a.ps1

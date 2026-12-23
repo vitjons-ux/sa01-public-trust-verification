@@ -58,22 +58,75 @@ function Test-Sa01PhaseAReadiness {
 function Test-Sa01PhaseBReadiness {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][System.Collections.IDictionary]$Evidence)
-  $required=@('phase_a_ready','trace_started','trace_stopped','telemetry_complete','process_identity','module_closure','unexpected_module_count','diagnostic_exit_code');$blockers=[Collections.Generic.List[string]]::new();foreach($name in $required){if(-not $Evidence.Contains($name)){$blockers.Add($name+' missing')|Out-Null}};if($Evidence.Contains('phase_a_ready') -and -not [bool]$Evidence.phase_a_ready){$blockers.Add('Phase A not ready')|Out-Null};foreach($name in @('trace_started','trace_stopped','telemetry_complete','process_identity','module_closure')){if($Evidence.Contains($name) -and -not [bool]$Evidence[$name]){$blockers.Add($name+' failed')|Out-Null}};if($Evidence.Contains('unexpected_module_count') -and [int]$Evidence.unexpected_module_count -ne 0){$blockers.Add('unexpected modules observed')|Out-Null};if($Evidence.Contains('diagnostic_exit_code') -and [int]$Evidence.diagnostic_exit_code -ne 0){$blockers.Add('diagnostic SignTool exit code is not zero')|Out-Null};[pscustomobject]@{Ready=($blockers.Count -eq 0);Blockers=@($blockers.ToArray())}
+  $required=@('phase_a_ready','trace_started','trace_stopped','telemetry_complete','process_identity','module_closure','unexpected_module_count','diagnostic_exit_code','lost_event_count','loaded_module_hashes_verified');$blockers=[Collections.Generic.List[string]]::new()
+  foreach($name in $required){if(-not $Evidence.Contains($name) -or $null -eq $Evidence[$name]){$blockers.Add($name+' missing or unknown')|Out-Null}}
+  foreach($name in @('phase_a_ready','trace_started','trace_stopped','telemetry_complete','process_identity','module_closure','loaded_module_hashes_verified')){if($Evidence.Contains($name) -and -not [bool]$Evidence[$name]){$blockers.Add($name+' failed')|Out-Null}}
+  if($Evidence.Contains('unexpected_module_count') -and $null -ne $Evidence.unexpected_module_count -and [int]$Evidence.unexpected_module_count -ne 0){$blockers.Add('unexpected modules observed')|Out-Null}
+  if($Evidence.Contains('lost_event_count') -and $null -ne $Evidence.lost_event_count -and [long]$Evidence.lost_event_count -ne 0){$blockers.Add('ETW event loss observed')|Out-Null}
+  if($Evidence.Contains('diagnostic_exit_code') -and $null -ne $Evidence.diagnostic_exit_code -and [int]$Evidence.diagnostic_exit_code -ne 0){$blockers.Add('diagnostic SignTool exit code is not zero')|Out-Null}
+  [pscustomobject]@{Ready=($blockers.Count -eq 0);Blockers=@($blockers.ToArray())}
 }
 
 function Test-Sa01RouteAReadiness {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][System.Collections.IDictionary]$Evidence)
-  $required=@('phase_b_ready','msi_bytes_match','msi_sha256_match','publisher_match','authenticode_integrity','signer_authority','chain','code_signing_eku','rfc3161_timestamp','timestamp_imprint_binding','tsa_chain','revocation','all_signatures_checked','warning_count','exit_code');$blockers=[Collections.Generic.List[string]]::new();foreach($name in $required){if(-not $Evidence.Contains($name)){$blockers.Add($name+' missing')|Out-Null}};if($Evidence.Contains('phase_b_ready') -and -not [bool]$Evidence.phase_b_ready){$blockers.Add('Phase B not ready')|Out-Null};foreach($name in @('msi_bytes_match','msi_sha256_match','publisher_match','authenticode_integrity','signer_authority','chain','code_signing_eku','rfc3161_timestamp','timestamp_imprint_binding','tsa_chain','revocation','all_signatures_checked')){if($Evidence.Contains($name) -and -not [bool]$Evidence[$name]){$blockers.Add($name+' failed or unknown')|Out-Null}};if($Evidence.Contains('warning_count') -and [int]$Evidence.warning_count -ne 0){$blockers.Add('SignTool reported warnings')|Out-Null};if($Evidence.Contains('exit_code') -and [int]$Evidence.exit_code -ne 0){$blockers.Add('SignTool exit code is not zero')|Out-Null};[pscustomobject]@{Ready=($blockers.Count -eq 0);Blockers=@($blockers.ToArray())}
+  $required=@('phase_b_ready','phase_c_telemetry_complete','phase_c_unexpected_module_count','phase_c_lost_event_count','phase_c_loaded_file_hashes_verified','msi_bytes_match','msi_sha256_match','publisher_match','authenticode_integrity','signer_authority','chain','code_signing_eku','rfc3161_timestamp','timestamp_imprint_binding','tsa_chain','revocation','all_signatures_checked','warning_count','exit_code');$blockers=[Collections.Generic.List[string]]::new()
+  foreach($name in $required){if(-not $Evidence.Contains($name) -or $null -eq $Evidence[$name]){$blockers.Add($name+' missing or unknown')|Out-Null}}
+  if($Evidence.Contains('phase_b_ready') -and -not [bool]$Evidence.phase_b_ready){$blockers.Add('Phase B not ready')|Out-Null}
+  foreach($name in @('phase_c_telemetry_complete','phase_c_loaded_file_hashes_verified','msi_bytes_match','msi_sha256_match','publisher_match','authenticode_integrity','signer_authority','chain','code_signing_eku','rfc3161_timestamp','timestamp_imprint_binding','tsa_chain','revocation','all_signatures_checked')){if($Evidence.Contains($name) -and -not [bool]$Evidence[$name]){$blockers.Add($name+' failed or unknown')|Out-Null}}
+  if($Evidence.Contains('phase_c_unexpected_module_count') -and $null -ne $Evidence.phase_c_unexpected_module_count -and [int]$Evidence.phase_c_unexpected_module_count -ne 0){$blockers.Add('Phase C unexpected modules observed')|Out-Null}
+  if($Evidence.Contains('phase_c_lost_event_count') -and $null -ne $Evidence.phase_c_lost_event_count -and [long]$Evidence.phase_c_lost_event_count -ne 0){$blockers.Add('Phase C ETW event loss observed')|Out-Null}
+  if($Evidence.Contains('warning_count') -and $null -ne $Evidence.warning_count -and [int]$Evidence.warning_count -ne 0){$blockers.Add('SignTool reported warnings')|Out-Null}
+  if($Evidence.Contains('exit_code') -and $null -ne $Evidence.exit_code -and [int]$Evidence.exit_code -ne 0){$blockers.Add('SignTool exit code is not zero')|Out-Null}
+  [pscustomobject]@{Ready=($blockers.Count -eq 0);Blockers=@($blockers.ToArray())}
+}
+
+function Test-Sa01PublisherMetadata {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][System.Collections.IDictionary]$Observed,[Parameter(Mandatory=$true)][System.Collections.IDictionary]$Profile)
+  $failures=[Collections.Generic.List[string]]::new()
+  foreach($field in @('simple_name','subject','issuer','thumbprint','certificate_sha256','code_signing_eku')){if(-not $Observed.Contains($field)){$failures.Add('observed '+$field+' missing')|Out-Null}}
+  foreach($field in @('profile_id','expected_simple_name','expected_subject','expected_issuer','expected_thumbprint','expected_certificate_sha256')){if(-not $Profile.Contains($field)){$failures.Add('profile '+$field+' missing')|Out-Null}}
+  if($Profile.Contains('expected_simple_name') -and [string]$Profile.expected_simple_name -and [string]$Observed.simple_name -cne [string]$Profile.expected_simple_name){$failures.Add('publisher simple name mismatch')|Out-Null}
+  if($Profile.Contains('expected_subject') -and [string]$Profile.expected_subject -and [string]$Observed.subject -cne [string]$Profile.expected_subject){$failures.Add('publisher subject mismatch')|Out-Null}
+  if($Profile.Contains('expected_issuer') -and [string]$Profile.expected_issuer -and [string]$Observed.issuer -cne [string]$Profile.expected_issuer){$failures.Add('publisher issuer mismatch')|Out-Null}
+  if($Profile.Contains('expected_thumbprint') -and [string]$Profile.expected_thumbprint -and [string]$Observed.thumbprint -cne [string]$Profile.expected_thumbprint){$failures.Add('publisher thumbprint mismatch')|Out-Null}
+  if($Profile.Contains('expected_certificate_sha256') -and [string]$Profile.expected_certificate_sha256 -and [string]$Observed.certificate_sha256 -cne [string]$Profile.expected_certificate_sha256){$failures.Add('publisher certificate SHA-256 mismatch')|Out-Null}
+  if(-not [bool]$Observed.code_signing_eku){$failures.Add('Code Signing EKU missing')|Out-Null}
+  [pscustomobject]@{ProfileId=[string]$Profile.profile_id;Matches=($failures.Count -eq 0);IdentityMatches=(@($failures|Where-Object{$_ -notmatch 'EKU'}).Count -eq 0);Failures=@($failures.ToArray())}
+}
+
+function Get-Sa01PublisherProfile {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][ValidateSet('MicrosoftSdkFiles','AppxSip','MicrosoftWindowsSystem','GoogleMsi')][string]$ProfileId)
+  switch($ProfileId){
+    'MicrosoftSdkFiles' { return [ordered]@{profile_id=$ProfileId;expected_simple_name='Microsoft Corporation';expected_subject='CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US';expected_issuer='CN=Microsoft Windows Code Signing PCA 2024, O=Microsoft Corporation, C=US';expected_thumbprint='0A24A6CC7DDDD7F637BCF9578B6CE274A7AF132A';expected_certificate_sha256=''} }
+    'AppxSip' { return [ordered]@{profile_id=$ProfileId;expected_simple_name='Microsoft Windows Kits Publisher';expected_subject='CN=Microsoft Windows Kits Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US';expected_issuer='CN=Microsoft Windows Code Signing PCA 2024, O=Microsoft Corporation, C=US';expected_thumbprint='2C3BD48A6836D6CEBAC6FFB4A972A0A69B5D6B49';expected_certificate_sha256='1317601a3b893a6dbd386f6d5e5800ae7252d3b1683cbcf88ee7c621300c2b7f'} }
+    'MicrosoftWindowsSystem' { return [ordered]@{profile_id=$ProfileId;expected_simple_name='Microsoft Windows';expected_subject='CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US';expected_issuer='';expected_thumbprint='';expected_certificate_sha256=''} }
+    'GoogleMsi' { return [ordered]@{profile_id=$ProfileId;expected_simple_name='Google LLC';expected_subject='';expected_issuer='';expected_thumbprint='';expected_certificate_sha256=''} }
+  }
+}
+
+function Get-Sa01CertificateMetadata {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+  $eku=[Collections.Generic.List[string]]::new()
+  foreach($ext in @($Certificate.Extensions|Where-Object{$_.Oid.Value -ceq '2.5.29.37'})){
+    if($ext -isnot [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]){throw 'certificate EKU extension has an unexpected runtime type'}
+    foreach($oid in $ext.EnhancedKeyUsages){$eku.Add([string]$oid.Value)|Out-Null}
+  }
+  $raw=$Certificate.RawData;$certHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()
+  [ordered]@{subject=[string]$Certificate.Subject;issuer=[string]$Certificate.Issuer;simple_name=[string]$Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false);thumbprint=[string]$Certificate.Thumbprint;certificate_sha256=$certHash;not_before_utc=$Certificate.NotBefore.ToUniversalTime().ToString('o');not_after_utc=$Certificate.NotAfter.ToUniversalTime().ToString('o');eku_oids=@($eku.ToArray()|Sort-Object -Unique);code_signing_eku=($eku -contains '1.3.6.1.5.5.7.3.3');timestamping_eku=($eku -contains '1.3.6.1.5.5.7.3.8')}
 }
 
 function Get-Sa01SignatureSummary {
   [CmdletBinding()]
-  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][string]$ExpectedPublisher)
-  $sig=Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop;$cert=$sig.SignerCertificate;$thumb=if($cert){$cert.Thumbprint}else{$null};$publisher=if($cert){$cert.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)}else{$null};$eku=@();if($cert){$ext=@($cert.Extensions|Where-Object{$_.Oid.Value -eq '2.5.29.37'});foreach($item in $ext){if($item -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]){$eku+=@($item.EnhancedKeyUsages|ForEach-Object{$_.Value})}}};[pscustomobject]@{Status=[string]$sig.Status;StatusMessage=([string]$sig.StatusMessage -replace '[\r\n|]',' ');Publisher=$publisher;ExpectedPublisher=$ExpectedPublisher;PublisherMatch=($publisher -ceq $ExpectedPublisher);SignerThumbprint=$thumb;SignerSubject=if($cert){$cert.Subject}else{$null};SignerIssuer=if($cert){$cert.Issuer}else{$null};SignerNotBeforeUtc=if($cert){$cert.NotBefore.ToUniversalTime().ToString('o')}else{$null};SignerNotAfterUtc=if($cert){$cert.NotAfter.ToUniversalTime().ToString('o')}else{$null};SignerEkuOids=@($eku|Sort-Object -Unique);CodeSigningEku=($eku -contains '1.3.6.1.5.5.7.3.3');TimestampCertificate=if($sig.TimeStamperCertificate){[pscustomobject]@{Subject=$sig.TimeStamperCertificate.Subject;Issuer=$sig.TimeStamperCertificate.Issuer;Thumbprint=$sig.TimeStamperCertificate.Thumbprint;NotBeforeUtc=$sig.TimeStamperCertificate.NotBefore.ToUniversalTime().ToString('o');NotAfterUtc=$sig.TimeStamperCertificate.NotAfter.ToUniversalTime().ToString('o')}}else{$null};TimestampEku=if($sig.TimeStamperCertificate){@($sig.TimeStamperCertificate.Extensions|Where-Object{$_.Oid.Value -eq '1.3.6.1.5.5.7.3.8'}|ForEach-Object{$_.Oid.Value})}else{@()}}
-}
-
-function Test-Sa01ExpectedFileIdentity {
+  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][System.Collections.IDictionary]$ExpectedProfile)
+  $sig=Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop;$signer=$sig.SignerCertificate;$tsa=$sig.TimeStamperCertificate;$signerMeta=$null;$tsaMeta=$null;$profileResult=$null
+  if($null -ne $signer){$signerMeta=Get-Sa01CertificateMetadata -Certificate $signer;$profileResult=Test-Sa01PublisherMetadata -Observed $signerMeta -Profile $ExpectedProfile}
+  if($null -ne $tsa){$tsaMeta=Get-Sa01CertificateMetadata -Certificate $tsa}
+  [pscustomobject]@{Status=[string]$sig.Status;StatusMessage=([string]$sig.StatusMessage -replace '[\r\n|]',' ');ProfileId=[string]$ExpectedProfile.profile_id;ProfileMatch=([bool]($profileResult -and $profileResult.Matches));ProfileIdentityMatch=([bool]($profileResult -and $profileResult.IdentityMatches));ProfileFailures=if($profileResult){@($profileResult.Failures)}else{@('signer certificate missing')};Publisher=if($signerMeta){[string]$signerMeta.simple_name}else{$null};ExpectedPublisher=[string]$ExpectedProfile.expected_simple_name;PublisherMatch=([bool]($profileResult -and $profileResult.IdentityMatches));SignerThumbprint=if($signerMeta){[string]$signerMeta.thumbprint}else{$null};SignerSubject=if($signerMeta){[string]$signerMeta.subject}else{$null};SignerIssuer=if($signerMeta){[string]$signerMeta.issuer}else{$null};SignerCertificateSha256=if($signerMeta){[string]$signerMeta.certificate_sha256}else{$null};SignerNotBeforeUtc=if($signerMeta){[string]$signerMeta.not_before_utc}else{$null};SignerNotAfterUtc=if($signerMeta){[string]$signerMeta.not_after_utc}else{$null};SignerEkuOids=if($signerMeta){@($signerMeta.eku_oids)}else{@()};CodeSigningEku=([bool]($signerMeta -and $signerMeta.code_signing_eku));SignerCertificate=$signer;SignerCertificateMetadata=$signerMeta;TimestampCertificate=$tsa;TimestampCertificateMetadata=$tsaMeta;TimestampEku=if($tsaMeta){@($tsaMeta.eku_oids)}else{@()};TimestampingEku=([bool]($tsaMeta -and $tsaMeta.timestamping_eku))}
+}function Test-Sa01ExpectedFileIdentity {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][System.Collections.IDictionary]$Observed,[Parameter(Mandatory=$true)][System.Collections.IDictionary]$Expected)
   $Observed.bytes -eq $Expected.bytes -and [string]$Observed.sha256 -ceq [string]$Expected.sha256 -and [string]$Observed.architecture -ceq [string]$Expected.architecture -and [string]$Observed.product_version -ceq [string]$Expected.product_version
@@ -81,10 +134,22 @@ function Test-Sa01ExpectedFileIdentity {
 
 function Test-Sa01ImportResolution {
   [CmdletBinding()]
-  param([Parameter(Mandatory=$true)][string[]]$Imports,[Parameter(Mandatory=$true)][string[]]$ResolvedModuleNames)
-  $resolved=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($name in $ResolvedModuleNames){$null=$resolved.Add([IO.Path]::GetFileName([string]$name))};$unresolved=[Collections.Generic.List[string]]::new();foreach($name in $Imports){$leaf=[IO.Path]::GetFileName([string]$name);if($leaf -match '^(?i:(?:api-ms-win|ext-ms-win)-[a-z0-9._-]+\.dll)$'){continue};if(-not $resolved.Contains($leaf)){$unresolved.Add($leaf)|Out-Null}};[pscustomobject]@{Complete=($unresolved.Count -eq 0);Unresolved=@($unresolved.ToArray())}
+  param([Parameter(Mandatory=$true)][string[]]$Imports,[Parameter(Mandatory=$true)][string[]]$ResolvedModuleNames,[System.Collections.IDictionary]$ResolvedApiSetHosts=@{})
+  $resolved=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($name in $ResolvedModuleNames){$null=$resolved.Add([IO.Path]::GetFileName([string]$name))}
+  $unresolved=[Collections.Generic.List[object]]::new();$apiMappings=[Collections.Generic.List[object]]::new()
+  foreach($name in $Imports){$leaf=[IO.Path]::GetFileName([string]$name);if($leaf -match '^(?i:(?:api-ms-win|ext-ms-win)-[a-z0-9._-]+\.dll)$'){$apiHostName=$null;foreach($key in @($ResolvedApiSetHosts.Keys)){if([string]$key -ieq $leaf){$apiHostName=[string]$ResolvedApiSetHosts[$key];break}};if($apiHostName -and $resolved.Contains([IO.Path]::GetFileName($apiHostName))){$apiMappings.Add([pscustomobject]@{contract=$leaf;host=[IO.Path]::GetFileName($apiHostName);result='PASS'})|Out-Null}else{$unresolved.Add([pscustomobject]@{name=$leaf;kind='API_SET_HOST_NOT_AUTHENTICATED'})|Out-Null};continue};if(-not $resolved.Contains($leaf)){$unresolved.Add([pscustomobject]@{name=$leaf;kind='PHYSICAL_FILE_NOT_RESOLVED'})|Out-Null}}
+  [pscustomobject]@{Complete=($unresolved.Count -eq 0);Unresolved=@($unresolved.ToArray());ApiSetMappings=@($apiMappings.ToArray())}
 }
 
+function Test-Sa01DependencyGraph {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][object[]]$Modules,[Parameter(Mandatory=$true)][object[]]$Edges,[int]$MaximumPhysicalModules=512,[int]$MaximumApiSetContracts=1024,[int]$MaximumEdges=50000)
+  $physical=@($Modules|Where-Object{[string]$_.resolution -in @('APP_LOCAL_PINNED_NUPKG','WINDOWS_SYSTEM32','WINDOWS_KNOWN_DLL')});$contracts=@($Modules|Where-Object{[string]$_.resolution -ceq 'WINDOWS_API_SET_CONTRACT'});$keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$duplicateKeys=[Collections.Generic.List[string]]::new()
+  foreach($module in $Modules){$key=if([string]$module.resolution -ceq 'WINDOWS_API_SET_CONTRACT'){[string]$module.name}else{[string]$module.path};if([string]::IsNullOrWhiteSpace($key) -or -not $keys.Add($key)){$duplicateKeys.Add([string]$key)|Out-Null}}
+  $adjacency=@{};foreach($edge in $Edges){$from=[string]$edge.from;if(-not $adjacency.ContainsKey($from)){$adjacency[$from]=[Collections.Generic.List[string]]::new()};$adjacency[$from].Add([string]$edge.to)|Out-Null}
+  $color=@{};$cycles=[Collections.Generic.List[object]]::new();$visit=$null;$visit={param([string]$node,[Collections.Generic.HashSet[string]]$stack);if($stack.Contains($node)){$cycles.Add([pscustomobject]@{node=$node;kind='RECURSIVE_IMPORT_CYCLE'})|Out-Null;return};if($color.ContainsKey($node) -and $color[$node] -eq 2){return};$color[$node]=1;$null=$stack.Add($node);$children=@();if($adjacency.ContainsKey($node)){$children=@($adjacency[$node])};foreach($next in $children){& $visit ([string]$next) $stack};$null=$stack.Remove($node);$color[$node]=2};foreach($node in @($adjacency.Keys)){if(-not $color.ContainsKey($node) -or $color[$node] -ne 2){& $visit ([string]$node) ([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}}
+  $limits=[ordered]@{physical=$physical.Count -le $MaximumPhysicalModules;api_set_contracts=$contracts.Count -le $MaximumApiSetContracts;edges=$Edges.Count -le $MaximumEdges;physical_count=$physical.Count;api_set_count=$contracts.Count;edge_count=$Edges.Count;maximum_physical=$MaximumPhysicalModules;maximum_api_set=$MaximumApiSetContracts;maximum_edges=$MaximumEdges};[pscustomobject]@{Complete=($duplicateKeys.Count -eq 0 -and $cycles.Count -eq 0 -and [bool]$limits.physical -and [bool]$limits.api_set_contracts -and [bool]$limits.edges);Limits=$limits;DuplicateKeys=@($duplicateKeys.ToArray());CycleCount=$cycles.Count;Cycles=@($cycles.ToArray())}
+}
 function Get-Sa01SignToolOsTarget {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][string]$WindowsBuild)
@@ -101,6 +166,14 @@ function Get-Sa01ExpectedImagePaths {
   @($paths|Sort-Object)
 }
 
+function Get-Sa01ExpectedImageFileHashes {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)][string]$ToolPath,[Parameter(Mandatory=$true)][string]$ToolSha256,[Parameter(Mandatory=$true)][object[]]$Modules)
+  if(-not [IO.Path]::IsPathFullyQualified($ToolPath) -or $ToolSha256 -notmatch '^[a-f0-9]{64}$'){throw 'SignTool process identity pin is incomplete'}
+  $map=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);$map[[IO.Path]::GetFullPath($ToolPath)]=$ToolSha256.ToLowerInvariant()
+  foreach($module in $Modules){$resolution=[string]$module.resolution;if($resolution -ceq 'WINDOWS_API_SET_CONTRACT'){continue};$path=[string]$module.path;$hash=[string]$module.sha256;if([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathFullyQualified($path) -or $hash -notmatch '^[a-f0-9]{64}$'){throw ('static physical module identity is incomplete: '+[string]$module.name)};$full=[IO.Path]::GetFullPath($path);if($map.ContainsKey($full) -and [string]$map[$full] -cne $hash){throw ('conflicting expected SHA-256 for physical module path '+$full)};$map[$full]=$hash.ToLowerInvariant()}
+  return $map
+}
 function Get-Sa01SafeExceptionText {
   param([Parameter(Mandatory=$true)][Exception]$Exception)
   $message=[string]$Exception.Message -replace '[\r\n|]',' ';$message=[regex]::Replace($message,'https?://[^\s"'']+','<redacted-url>');$message=[regex]::Replace($message,'(?i)(token|authorization|password|secret)\s*[:=]\s*[^\s;]+','$1=<redacted>');if($message.Length -gt 500){$message=$message.Substring(0,500)};$message
