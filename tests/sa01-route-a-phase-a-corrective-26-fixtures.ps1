@@ -61,9 +61,11 @@ try{
     Reject {Get-Sa01PeExportIdentities -Path $driver -ExpectedSha256 ('b'*64)} 'PE identity mismatch'
     $module=@{name='winspool.drv';resolution='WINDOWS_SYSTEM32';path=$driver;sha256=$sha;architecture='AMD64';authenticode_status='Valid';profile_match=$true;code_signing_eku=$true;product_version='10.0.20348.1'}
     $contract=@{name='api-ms-test-l1-1-0';resolution='WINDOWS_API_SET_CONTRACT';host='winspool.drv';host_path=$driver;result='HOST_RESOLVED_FROM_LOADER_BINDING'}
-    $edges=@(@{from='a.dll';to='api-ms-test-l1-1-0';kind='NORMAL_IMPORT';source_symbols=@('Example');symbols_complete=$true},@{from='api-ms-test-l1-1-0';to='winspool.drv';kind='API_SET_HOST'})
+    $edges=@(@{from='a.dll';to='api-ms-test-l1-1-0';kind='NORMAL_IMPORT';source_symbols=@('Example');symbols_complete=$true},@{from='api-ms-test-l1-1-0';to='winspool.drv';kind='API_SET_HOST';resolver_status='HOST_RESOLVED_FROM_LOADER_BINDING'},@{from='api-ms-test-l1-1-0';to='winspool.drv';kind='API_SET_HOST'})
     $bound=@(Get-Sa01DriverHostBindings -Modules @($module,$contract) -Edges $edges)
     Check ($bound.Count -eq 1 -and $bound[0].result -ceq 'PASS' -and $bound[0].sha256 -ceq $sha) 'synthetic driver host and export bound'
+    $conflict=@($edges)+@(@{from='api-ms-test-l1-1-0';to='other.dll';kind='API_SET_HOST'});$ambiguous=@(Get-Sa01DriverHostBindings -Modules @($module,$contract) -Edges $conflict)
+    Check ($ambiguous[0].result -ceq 'BLOCKED') 'conflicting driver host edge blocked'
     $edges[0].source_symbols=@('Missing')
     $bound=@(Get-Sa01DriverHostBindings -Modules @($module,$contract) -Edges $edges)
     Check ($bound[0].result -ceq 'BLOCKED') 'missing driver export blocked'
@@ -74,6 +76,29 @@ try{
     $mapped=Get-Sa01RuntimeModuleAssessment -Modules @($module,$contract) -WindowsCoverage @{result='PASS'} -SdkCoverage $proof -WindowsBuild '20348.6019' -InstalledKb 'KB5143584'
     Check ($mapped.result -ceq 'UNKNOWN') 'runtime without advisory source binding blocked'
   }finally{$env:WINDIR=$oldWindir}
+  $idsDir=Join-Path $root 'legacy-ids';New-Item -ItemType Directory -Path $idsDir|Out-Null
+  $legacy=@(foreach($id in @('2017-May-B','Dec-2026')){[pscustomobject]@{ID=$id;InitialReleaseDate=$script:update.InitialReleaseDate;CurrentReleaseDate=$script:update.CurrentReleaseDate;CvrfUrl=('https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/'+$id)}})
+  function Get-Sa01MsrcCvrfSnapshot {param([string]$Uri,[string]$Destination,[long]$MaximumBytes);$id=[IO.Path]::GetFileNameWithoutExtension($Destination).Substring(10);$text=$script:fixture.Replace('2026-Dec',$id);[IO.File]::WriteAllText($Destination,$text,[Text.UTF8Encoding]::new($false));[pscustomobject]@{Uri=$Uri;StatusCode=200;ResponseDateUtc=[DateTimeOffset]::UtcNow.ToString('o');Bytes=(Get-Item -LiteralPath $Destination).Length;Sha256=(Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant();Path=$Destination}}
+  $legacySet=Get-RouteAMsrcCvrfSet -RequiredRecords $legacy -EvidenceDirectory $idsDir -NowUtc ([DateTimeOffset]::UtcNow)
+  Check ($legacySet.Result -ceq 'PASS' -and $legacySet.Count -eq 2) 'supported legacy MSRC IDs preserve identity'
+  New-Item -ItemType Directory -Path (Join-Path $root 'duplicate')|Out-Null
+  $duplicateSet=Get-RouteAMsrcCvrfSet -RequiredRecords @($legacy[0],$legacy[0]) -EvidenceDirectory (Join-Path $root 'duplicate') -NowUtc ([DateTimeOffset]::UtcNow)
+  Check ($duplicateSet.Result -ceq 'BLOCKED' -and $duplicateSet.Count -eq 1 -and $duplicateSet.FailureCount -eq 1) 'duplicate legacy IDs blocked'
+  $caseDuplicate=[pscustomobject]@{ID='2017-may-b';InitialReleaseDate=$script:update.InitialReleaseDate;CurrentReleaseDate=$script:update.CurrentReleaseDate;CvrfUrl='https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2017-may-b'}
+  New-Item -ItemType Directory -Path (Join-Path $root 'case-duplicate')|Out-Null
+  $caseSet=Get-RouteAMsrcCvrfSet -RequiredRecords @($legacy[0],$caseDuplicate) -EvidenceDirectory (Join-Path $root 'case-duplicate') -NowUtc ([DateTimeOffset]::UtcNow)
+  Check ($caseSet.Result -ceq 'BLOCKED' -and $caseSet.FailureCount -eq 1) 'case-variant duplicate MSRC ID blocked'
+  & {
+    $fixtureDoc=[xml]'<cvrfdoc><ProductTree><FullProductName ProductID="1">Windows Server 2022</FullProductName></ProductTree><Vulnerability><CVE>CVE-2026-12345</CVE><ProductStatuses><Status Type="Known Affected"><ProductID>1</ProductID></Status></ProductStatuses><Remediations><Remediation Type="Vendor Fix"><Description>KB5133464</Description><ProductID>1</ProductID></Remediation></Remediations></Vulnerability></cvrfdoc>'
+    function Get-RouteAHttpText {param($Uri,$Name,$Destination,$MaximumBytes);[pscustomobject]@{Text='fixture';Sha256=('a'*64);FinalHost=([uri]$Uri).Host}}
+    function Get-WindowsSupportKbEvidence {param($Html,$CatalogHtml,$ExpectedKb,$ReleaseRow,$SupportSha256,$CatalogSha256,$ReleaseHistorySha256,[switch]$RequireCatalogUpdateId);[pscustomobject]@{result='PASS';cumulative='YES';kb=$ExpectedKb;product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=$ReleaseRow.build;source_sha256=('a'*64);support_sha256=('a'*64);catalog_sha256=('a'*64);release_history_sha256=('a'*64);source_url='https://support.microsoft.com/help/fixture';includes_kbs=@($ReleaseRow.includes_kbs)}}
+    $releaseRows=@(@{kb='KB5143584';build='20348.6019';source_url='https://support.microsoft.com/help/fixture';includes_kbs=@('KB5133464')},@{kb='KB5133464';build='20348.6016';source_url='https://support.microsoft.com/help/fixture';includes_kbs=@()})
+    $assessment=Get-Sa01WindowsAdvisoryEvidence -Document $fixtureDoc -SourceSha256 ('a'*64) -SourceAgeMinutes 1 -Build '20348.6019' -InstalledKb 'KB5143584' -EvidenceDirectory $root -WindowsReleaseRows $releaseRows -ReleaseHistorySha256 ('a'*64)
+    Check ($assessment.result -ceq 'PASS' -and $assessment.fixed -eq 1 -and @($assessment.evidence_rows|Where-Object{$_.kb -ceq 'KB5143584'}).Count -eq 1) 'installed KB included in remediation evidence'
+    $naDoc=[xml]'<cvrfdoc><Vulnerability><CVE>CVE-2026-12345</CVE><ProductStatuses><Status Type="Known Not Affected"><ProductID>1</ProductID></Status></ProductStatuses></Vulnerability></cvrfdoc>'
+    $na=@(Get-CvrfAdvisoryAssessment -Document $naDoc -ComponentId 'Windows Server 2022' -ComponentVersion '20348.6019' -ProductIds @('1') -SourceSha256 ('a'*64) -SourceAgeMinutes 1 -ComponentKind 'WindowsServer2022' -InstalledWindowsBuild '20348.6019' -InstalledWindowsKb 'KB5143584')
+    Check ($na.Count -eq 1 -and $na[0].status -ceq 'NOT_APPLICABLE_WITH_EVIDENCE' -and @($na[0].remediation_groups).Count -eq 0) 'explicit nonaffected result handles optional properties'
+  }
   $emptyRoot=Join-Path $root 'empty-evidence';$decisionRoot=Join-Path $root 'decision-blocked'
   New-Item -ItemType Directory -Path $emptyRoot|Out-Null
   $savedOutput=$env:GITHUB_OUTPUT

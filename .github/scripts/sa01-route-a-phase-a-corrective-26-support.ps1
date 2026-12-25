@@ -139,8 +139,9 @@ function Get-Sa01DriverHostBindings([object[]]$Modules,[object[]]$Edges){
       if(-not [string]::Equals([IO.Path]::GetFullPath($path),$expected,[StringComparison]::OrdinalIgnoreCase) -or [string](Get-Sa01FieldValue $m 'architecture') -cne 'AMD64' -or [string](Get-Sa01FieldValue $m 'authenticode_status') -cne 'Valid' -or -not [bool](Get-Sa01FieldValue $m 'profile_match' $false) -or -not [bool](Get-Sa01FieldValue $m 'code_signing_eku' $false) -or $sha -cnotmatch '^[a-f0-9]{64}$'){throw 'driver PE, signature or physical identity incomplete'}
       if(-not $cache.ContainsKey($sha)){$cache[$sha]=Get-Sa01PeExportIdentities -Path $path -ExpectedSha256 $sha}
       $imports=@($Edges|Where-Object{[string](Get-Sa01FieldValue $_ 'to') -ieq $name -and [string](Get-Sa01FieldValue $_ 'kind') -in @('NORMAL_IMPORT','DELAY_IMPORT','FORWARDED_EXPORT')})
-      $hostEdges=@($Edges|Where-Object{[string](Get-Sa01FieldValue $_ 'from') -ieq $name -and [string](Get-Sa01FieldValue $_ 'to') -ieq $hostName -and [string](Get-Sa01FieldValue $_ 'kind') -ceq 'API_SET_HOST'})
-      if($imports.Count -lt 1 -or $hostEdges.Count -ne 1){throw 'driver dependency edges missing or ambiguous'}
+      $hostEdges=@($Edges|Where-Object{[string](Get-Sa01FieldValue $_ 'from') -ieq $name -and [string](Get-Sa01FieldValue $_ 'kind') -ceq 'API_SET_HOST'})
+      $resolverEdges=@($hostEdges|Where-Object{[string](Get-Sa01FieldValue $_ 'resolver_status') -ceq $resolverResult})
+      if($imports.Count -lt 1 -or $resolverEdges.Count -ne 1 -or @($hostEdges|Where-Object{[string](Get-Sa01FieldValue $_ 'to') -ine $hostName}).Count -ne 0){throw 'driver dependency edges missing or ambiguous'}
       $symbols=@(foreach($edge in $imports){
         if(-not [bool](Get-Sa01FieldValue $edge 'symbols_complete' $false)){throw 'driver import symbol inventory incomplete'}
         foreach($symbol in @(Get-Sa01FieldValue $edge 'source_symbols' @())){[string]$symbol}
@@ -188,6 +189,25 @@ function Get-Sa01OperationDelayEvidence([object[]]$Edges,[object[]]$Unresolved){
     $rows.Add([pscustomobject]@{importer=$importer;module=(Get-Sa01FieldValue $item 'module');contract=$contract;symbols=@(Get-Sa01FieldValue $item 'symbols' @());symbols_complete=(Get-Sa01FieldValue $item 'symbols_complete' $false);platform_disposition=$platform;importer_path_state=$pathState;importer_path=$path;operation_disposition='CONDITIONAL_OPERATION_REACHABILITY_UNPROVEN';reason='Delay import presence and platform availability do not establish whether the approved SignTool operation calls it';result='BLOCKED'})|Out-Null
   }
   @($rows.ToArray())
+}
+
+
+function Add-Sa01ApiOperationEvidence([object[]]$Contracts,[object[]]$Edges){
+  $references=[Collections.Generic.List[object]]::new()
+  foreach($contract in $Contracts){
+    foreach($reference in @(Get-Sa01FieldValue $contract 'references' @())){
+      if($null -eq $reference){continue}
+      $references.Add([pscustomobject]@{importer=(Get-Sa01FieldValue $reference 'importer');module=(Get-Sa01FieldValue $reference 'module');contract=(Get-Sa01FieldValue $contract 'contract');resolver_status=(Get-Sa01FieldValue $contract 'resolver_status');symbols=@((Get-Sa01FieldValue $reference 'symbol'));symbols_complete=(Get-Sa01FieldValue $reference 'symbols_complete' $false);import_type=(Get-Sa01FieldValue $reference 'import_type')})|Out-Null
+    }
+  }
+  $assessments=if($references.Count -gt 0){@(Get-Sa01OperationDelayEvidence -Edges $Edges -Unresolved @($references.ToArray()))}else{@()}
+  foreach($contract in $Contracts){
+    $name=[string](Get-Sa01FieldValue $contract 'contract')
+    $items=@($assessments|Where-Object{[string]$_.contract -ceq $name})
+    $contract|Add-Member -NotePropertyName operation_evidence -NotePropertyValue $items -Force
+    $contract|Add-Member -NotePropertyName operation_disposition -NotePropertyValue 'CONDITIONAL_OPERATION_REACHABILITY_UNPROVEN' -Force
+    $contract|Add-Member -NotePropertyName operation_result -NotePropertyValue 'BLOCKED' -Force
+  }
 }
 
 function Get-Sa01RuntimeModuleAssessment {

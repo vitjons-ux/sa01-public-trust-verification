@@ -196,7 +196,8 @@ function Test-AdvisoryCoverage {
   if($null -eq $Assessment -or @($Assessment).Count -eq 0){return $false}
   foreach($item in $Assessment){
     if([string]::IsNullOrWhiteSpace([string]$item.component_id) -or [string]::IsNullOrWhiteSpace([string]$item.version) -or [string]::IsNullOrWhiteSpace([string]$item.advisory_id) -or [string]::IsNullOrWhiteSpace([string]$item.affected_range)){return $false}
-    if([string]$item.advisory_id -ne 'NONE_REPORTED' -and [string]$item.advisory_id -notmatch '^(?i:GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}|CVE-\d{4}-\d{4,})$'){return $false}
+    $isWindowsAdv=([string]$item.component_id -ceq 'Windows Server 2022' -and [string]$item.source -ceq 'Microsoft MSRC' -and [string]$item.advisory_id -cmatch '^ADV\d{6}$')
+    if([string]$item.advisory_id -ne 'NONE_REPORTED' -and -not $isWindowsAdv -and [string]$item.advisory_id -notmatch '^(?i:GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}|CVE-\d{4}-\d{4,})$'){return $false}
     if([string]$item.status -notin @('FIXED','NOT_APPLICABLE_WITH_EVIDENCE')){return $false}
     if([string]$item.status -eq 'FIXED' -and [string]::IsNullOrWhiteSpace([string]$item.fixed_version)){return $false}
     if([string]$item.advisory_id -eq 'NONE_REPORTED' -and [string]$item.status -ne 'NOT_APPLICABLE_WITH_EVIDENCE'){return $false}
@@ -935,6 +936,18 @@ function Get-NuGetEffectiveSnapshot {
   $finalMap=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase);foreach($packageId in $merged.Keys){$finalMap[$packageId]=@($merged[$packageId].ToArray())}
   return [pscustomobject]@{Map=$finalMap;IndexSha256=$Before.IndexSha256;Pages=@($evidence.ToArray());BaseAgeMinutes=($NowUtc-$base.Updated).TotalMinutes;UpdateAgeMinutes=$updateAge;IndexResponseAgeMinutes=$indexAge;EffectiveAgeMinutes=[Math]::Max($indexAge,$updateAge);CombinedSha256=$sourceHash;Result='PASS'}
 }
+function Get-Sa01WindowsCumulativePolicy {
+  param([object]$Snapshot)
+  $url='https://learn.microsoft.com/en-us/windows/deployment/update/servicing-stack-updates'
+  if([string]$Snapshot.Uri -cne $url -or [string]$Snapshot.FinalHost -cne 'learn.microsoft.com' -or
+    [int]$Snapshot.StatusCode -ne 200 -or [string]$Snapshot.Sha256 -notmatch '^[a-f0-9]{64}$'){throw 'Windows cumulative policy source identity is not bound'}
+  $text=[Net.WebUtility]::HtmlDecode([regex]::Replace([string]$Snapshot.Text,'(?is)<script\b.*?</script>|<style\b.*?</style>|<[^>]+>',' '))
+  $text=[regex]::Replace($text,'\s+',' ')
+  if($text -notmatch '(?i)Windows Server' -or $text -notmatch '(?i)Each cumulative update includes the changes and fixes from all previous updates'){
+    throw 'Microsoft cumulative update policy statement is missing'
+  }
+  [pscustomobject]@{result='PASS';source_url=$url;source_sha256=[string]$Snapshot.Sha256;scope='WINDOWS_SERVER_SAME_PRODUCT_ARCHITECTURE_SERVICING_BRANCH'}
+}
 function Get-WindowsCumulativeFixDisposition {
   param([string[]]$RequiredFixIds,[object[]]$EvidenceRows,[string]$InstalledBuild,[string]$InstalledKb,[string]$Product='Windows Server 2022',[string]$Architecture='x64',[string]$ServicingBranch='LTSC',[object[]]$AlternativeFixGroups=@())
   if($InstalledBuild -notmatch '^20348\.\d+$' -or $InstalledKb -notmatch '^KB\d{6,8}$' -or $Product -cne 'Windows Server 2022' -or $Architecture -cne 'x64' -or $ServicingBranch -cne 'LTSC'){return [pscustomobject]@{Status='UNKNOWN';Evidence=@();RemediationGroups=@();Rationale='installed Windows product/architecture/branch/build not fully bound'}}
@@ -952,14 +965,41 @@ function Get-WindowsCumulativeFixDisposition {
       if($fix -notmatch '^KB\d{6,8}$'){$groupStatus='UNKNOWN';break}
       $targets=@($EvidenceRows|Where-Object{$_.kb -ieq $fix -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES' -and $_.source_sha256 -match '^[a-f0-9]{64}$' -and $_.source_url})
       if($targets.Count -ne 1){$groupStatus='UNKNOWN';$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='UNKNOWN';reason='required remediation KB lacks unique same-product official evidence'})|Out-Null;break}
+      $policyEdge=$false
       if($fix -ieq $InstalledKb){$pathIds=@($InstalledKb)}else{
         $q=[Collections.Generic.Queue[object]]::new();$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);$q.Enqueue([pscustomobject]@{kb=$InstalledKb;path=@($InstalledKb)});$pathIds=$null
         while($q.Count -gt 0 -and $null -eq $pathIds){$state=$q.Dequeue();$nodeKb=[string]$state.kb;if(-not $seen.Add($nodeKb)){continue};$nodes=@($EvidenceRows|Where-Object{$_.kb -ieq $nodeKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES' -and $_.source_sha256 -match '^[a-f0-9]{64}$' -and $_.source_url});if($nodes.Count -ne 1){continue};foreach($parent in @($nodes[0].includes_kbs)){if([string]$parent -match '^KB\d{6,8}$'){$nextPath=@($state.path)+@([string]$parent);if([string]$parent -ieq $fix){$pathIds=$nextPath;break};$q.Enqueue([pscustomobject]@{kb=[string]$parent;path=$nextPath})}}}
+        if($null -eq $pathIds){
+          $target=$targets[0];$currentPolicy=if($current[0].PSObject.Properties['cumulative_policy']){$current[0].cumulative_policy}else{$null}
+          $targetPolicy=if($target.PSObject.Properties['cumulative_policy']){$target.cumulative_policy}else{$null}
+          $policyUrl='https://learn.microsoft.com/en-us/windows/deployment/update/servicing-stack-updates'
+          $boundPolicy=($null -ne $currentPolicy -and $null -ne $targetPolicy -and
+            $currentPolicy.result -ceq 'PASS' -and $targetPolicy.result -ceq 'PASS' -and
+            $currentPolicy.source_url -ceq $policyUrl -and $targetPolicy.source_url -ceq $policyUrl -and
+            $currentPolicy.source_sha256 -match '^[a-f0-9]{64}$' -and $currentPolicy.source_sha256 -ceq $targetPolicy.source_sha256)
+          $boundNodes=$false
+          if($boundPolicy){
+            $boundNodes=(@(@($current[0],$target)|Where-Object{
+              $_.PSObject.Properties['support_sha256'] -and $_.PSObject.Properties['catalog_sha256'] -and $_.PSObject.Properties['release_history_sha256'] -and
+              $_.build -match '^20348\.\d+$' -and $_.support_sha256 -match '^[a-f0-9]{64}$' -and
+              $_.catalog_sha256 -match '^[a-f0-9]{64}$' -and $_.release_history_sha256 -match '^[a-f0-9]{64}$'
+            })).Count -eq 2
+          }
+          if($boundPolicy -and $boundNodes -and [version]$InstalledBuild -gt [version]$target.build){
+            $pathIds=@($InstalledKb,$fix);$policyEdge=$true
+          }
+        }
         if($null -eq $pathIds){$groupStatus='UNKNOWN';$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='UNKNOWN';reason=('no evidence path from '+$InstalledKb+' to '+$fix)})|Out-Null;break}
       }
       $pathNodes=[Collections.Generic.List[object]]::new();$pathEdges=[Collections.Generic.List[object]]::new()
       foreach($nodeKb in $pathIds){$node=@($EvidenceRows|Where-Object{$_.kb -ieq $nodeKb -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($node.Count -ne 1){$groupStatus='UNKNOWN';break};$pathNodes.Add([pscustomobject]@{kb=[string]$node[0].kb;build=[string]$node[0].build;source_url=[string]$node[0].source_url;source_sha256=[string]$node[0].source_sha256;support_sha256=[string]$node[0].support_sha256;catalog_sha256=[string]$node[0].catalog_sha256;release_history_sha256=[string]$node[0].release_history_sha256;includes_kbs=@($node[0].includes_kbs)})|Out-Null}
-      for($i=0;$i -lt ($pathIds.Count-1);$i++){$from=@($EvidenceRows|Where-Object{$_.kb -ieq $pathIds[$i] -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($from.Count -ne 1 -or @($from[0].includes_kbs|Where-Object{$_ -ieq $pathIds[$i+1]}).Count -ne 1){$groupStatus='UNKNOWN';break};$pathEdges.Add([pscustomobject]@{from_kb=[string]$pathIds[$i];relation='includes_kb';to_kb=[string]$pathIds[$i+1];source_sha256=[string]$from[0].source_sha256;source_url=[string]$from[0].source_url})|Out-Null}
+      for($i=0;$i -lt ($pathIds.Count-1);$i++){$from=@($EvidenceRows|Where-Object{$_.kb -ieq $pathIds[$i] -and $_.product -ceq $Product -and $_.architecture -ceq $Architecture -and $_.servicing_branch -ceq $ServicingBranch -and $_.cumulative -ceq 'YES'});if($from.Count -ne 1){$groupStatus='UNKNOWN';break}
+        if($policyEdge -and $i -eq 0){
+          $pathEdges.Add([pscustomobject]@{from_kb=[string]$pathIds[$i];relation='SAME_BRANCH_CUMULATIVE_POLICY_AND_BUILD';to_kb=[string]$pathIds[$i+1];source_sha256=[string]$currentPolicy.source_sha256;source_url=[string]$currentPolicy.source_url})|Out-Null
+        }else{
+          if(@($from[0].includes_kbs|Where-Object{$_ -ieq $pathIds[$i+1]}).Count -ne 1){$groupStatus='UNKNOWN';break}
+          $pathEdges.Add([pscustomobject]@{from_kb=[string]$pathIds[$i];relation='includes_kb';to_kb=[string]$pathIds[$i+1];source_sha256=[string]$from[0].source_sha256;source_url=[string]$from[0].source_url})|Out-Null
+        }}
       if($groupStatus -ne 'FIXED'){break};$groupEvidence.Add([pscustomobject]@{required_kb=$fix;result='FIXED';path=@($pathIds);path_nodes=@($pathNodes.ToArray());path_edges=@($pathEdges.ToArray())})|Out-Null
     }
     $groupResults.Add([pscustomobject]@{group_id=$group.group_id;relation=$group.relation;required_fix_ids=@($group.required_fix_ids);status=$groupStatus;evidence=@($groupEvidence.ToArray());source_basis=$group.source_basis})|Out-Null
@@ -1108,6 +1148,29 @@ function Get-DotNetHistoricalNuGetDisposition {
   $affected=@($decisions|Where-Object{$_.status -eq 'AFFECTED'});$unknown=@($decisions|Where-Object{$_.status -eq 'UNKNOWN'});$status=if($affected.Count){'AFFECTED'}elseif($unknown.Count){'UNKNOWN'}else{'FIXED'}
   return [pscustomobject]@{Status=$status;Rationale=('official advisory package scope intersects pinned historical verifier closure; '+$status);Evidence=[ordered]@{cve_id=$CveId;source_url=[string]$AdvisoryEvidence.SourceUrl;source_sha256=[string]$AdvisoryEvidence.SourceSha256;applicable_packages=@($decisions.ToArray());deps_sha256=$HistoricalDepsSha256;runtimeconfig_sha256=$HistoricalRuntimeConfigSha256;historical_sdk_version=$HistoricalSdkVersion;historical_nuget_version=$HistoricalNuGetPackageVersion;runtime_frameworks=@($HistoricalRuntimeFrameworks)}}
 }
+function Get-Sa01CvrfRemediationKbIds {
+  param([Xml.XmlNode]$Remediation)
+  $description=$Remediation.SelectSingleNode("./*[local-name()='Description']")
+  $url=$Remediation.SelectSingleNode("./*[local-name()='URL']")
+  $descriptionText=if($description){[string]$description.InnerText}else{''}
+  $urlText=if($url){[string]$url.InnerText}else{''}
+  # MSRC numeric descriptions are bound to the matching official KB or Catalog URL.
+  if($descriptionText -cmatch '^\d{6,8}$'){
+    $u=$null
+    if(-not [uri]::TryCreate($urlText,[UriKind]::Absolute,[ref]$u) -or $u.Scheme -cne 'https' -or $u.UserInfo -or $u.Fragment){return @()}
+    $support=($u.Host -ceq 'support.microsoft.com' -and $u.AbsolutePath -ceq ('/help/'+$descriptionText) -and -not $u.Query)
+    $catalog=($u.Host -cin @('catalog.update.microsoft.com','www.catalog.update.microsoft.com') -and
+      $u.AbsolutePath -ieq '/v7/site/Search.aspx' -and $u.Query -ieq ('?q=KB'+$descriptionText))
+    if($support -or $catalog){return @('KB'+$descriptionText)}
+    return @()
+  }
+  $ids=[Collections.Generic.List[string]]::new()
+  foreach($m in [regex]::Matches(($descriptionText+' '+$urlText),'(?i)\bKB\s*(?<id>\d{6,8})\b')){
+    $kb='KB'+$m.Groups['id'].Value
+    if(-not $ids.Contains($kb)){$ids.Add($kb)|Out-Null}
+  }
+  @($ids.ToArray())
+}
 function Get-CvrfAdvisoryAssessment {
   param(
     [Parameter(Mandatory=$true)][xml]$Document,
@@ -1139,7 +1202,7 @@ function Get-CvrfAdvisoryAssessment {
       foreach($remediation in $vulnerability.SelectNodes("./*[local-name()='Remediations']/*[local-name()='Remediation']")){
         if($remediation.GetAttribute('Type') -ne 'Vendor Fix'){continue};$remMatches=$false;foreach($productNode in $remediation.SelectNodes("./*[local-name()='ProductID']")){if($target.Contains([string]$productNode.InnerText)){$remMatches=$true;break}};if(-not $remMatches){continue};$remediationIndex++
         $description=$remediation.SelectSingleNode("./*[local-name()='Description']");$url=$remediation.SelectSingleNode("./*[local-name()='URL']");$fixText='';if($description){$fixText=[string]$description.InnerText};if($url){$fixText+=' '+[string]$url.InnerText};$groupFixes=[Collections.Generic.List[string]]::new()
-        foreach($match in [regex]::Matches($fixText,'(?i)\bKB\s*(?<id>\d{6,8})\b')){$kb='KB'+$match.Groups['id'].Value;if(-not $groupFixes.Contains($kb)){$groupFixes.Add($kb)|Out-Null};if(-not $requiredFixes.Contains($kb)){$requiredFixes.Add($kb)|Out-Null}}
+        foreach($kb in @(Get-Sa01CvrfRemediationKbIds $remediation)){if(-not $groupFixes.Contains($kb)){$groupFixes.Add($kb)|Out-Null};if(-not $requiredFixes.Contains($kb)){$requiredFixes.Add($kb)|Out-Null}}
         if($groupFixes.Count -gt 0){$remediationGroups.Add([pscustomobject]@{group_id=('CVRF-'+$advisoryId+'-REMEDIATION-'+$remediationIndex);required_fix_ids=@($groupFixes.ToArray());description=$fixText})|Out-Null}
       }
       $required=@($requiredFixes|Select-Object -Unique);$fixed=$null;$disposition=$null
@@ -1162,8 +1225,17 @@ function Get-CvrfAdvisoryAssessment {
         $fixed=if($requiredFix){$requiredFix}else{$FixedVersion}
       }
       $range='CVRF product status: '+$affectedStatus+'; per-component remediation required'
-      if($advisoryId -notmatch '^CVE-\d{4}-\d{4,}$'){$disposition=[pscustomobject]@{Status='UNKNOWN';Rationale='CVRF advisory identifier is missing or invalid'}}
-      $rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id=$advisoryId;affected_range=$range;required_fix_ids=$required;fixed_version=$fixed;status=$disposition.Status;source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale=$disposition.Rationale;remediation_groups=if($ComponentKind -eq 'WindowsServer2022'){@($disposition.RemediationGroups)}else{$null};supersedence_evidence=if($ComponentKind -eq 'WindowsServer2022'){@($disposition.Evidence)}else{$null};source_url='Microsoft MSRC CVRF'})|Out-Null
+      # Windows CVRF also uses Microsoft ADV identifiers in the CVE element.
+      # Keep the exact identifier and evaluate its product status and remediation.
+      $validCve=$advisoryId -cmatch '^CVE-\d{4}-\d{4,}$'
+      $validWindowsAdv=$ComponentKind -ceq 'WindowsServer2022' -and $advisoryId -cmatch '^ADV\d{6}$'
+      if(-not $validCve -and -not $validWindowsAdv){$disposition=[pscustomobject]@{Status='UNKNOWN';Rationale='CVRF advisory identifier is missing or invalid'}}
+      $remediationEvidence=@();$supersedenceEvidence=@()
+      if($ComponentKind -eq 'WindowsServer2022'){
+        if($disposition.PSObject.Properties['RemediationGroups']){$remediationEvidence=@($disposition.RemediationGroups)}
+        if($disposition.PSObject.Properties['Evidence']){$supersedenceEvidence=@($disposition.Evidence)}
+      }
+      $rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id=$advisoryId;affected_range=$range;required_fix_ids=$required;fixed_version=$fixed;status=$disposition.Status;source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale=$disposition.Rationale;remediation_groups=if($ComponentKind -eq 'WindowsServer2022'){@($remediationEvidence)}else{$null};supersedence_evidence=if($ComponentKind -eq 'WindowsServer2022'){@($supersedenceEvidence)}else{$null};source_url='Microsoft MSRC CVRF'})|Out-Null
     }
   }
   if($matchedRows -eq 0){$rows.Add([pscustomobject]@{component_id=$ComponentId;version=$ComponentVersion;advisory_id='NONE_REPORTED';affected_range='Complete CVRF product-status scan contains no matching affected product record';fixed_version=$null;status='NOT_APPLICABLE_WITH_EVIDENCE';source=$Source;source_sha256=$SourceSha256;source_age_minutes=$SourceAgeMinutes;rationale='exact product ID checked in the complete CVRF';source_url='Microsoft MSRC CVRF'})|Out-Null}
@@ -1199,6 +1271,19 @@ function Get-WindowsServer2022ReleaseRows {
   if($rows.Count -lt 2){throw 'Windows Server 2022 release-history rows incomplete'}
   $duplicates=@($rows|Group-Object kb|Where-Object{$_.Count -gt 1});if($duplicates.Count){throw 'duplicate Windows Server 2022 release-history KB rows'}
   return $rows.ToArray()
+}
+function Get-Sa01WindowsSupportKbIdentity {
+  param([object]$Snapshot,[string]$ExpectedKb)
+  $url='https://support.microsoft.com/help/'+$ExpectedKb.Substring(2)
+  if($ExpectedKb -cnotmatch '^KB\d{6,8}$' -or [string]$Snapshot.Uri -cne $url -or
+    [string]$Snapshot.FinalHost -cne 'support.microsoft.com' -or [int]$Snapshot.StatusCode -ne 200 -or
+    [string]$Snapshot.Sha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'Microsoft Support KB identity source invalid'}
+  $headings=@([regex]::Matches([string]$Snapshot.Text,'(?is)<h1\b[^>]*>(?<text>.*?)</h1>')|ForEach-Object{[Net.WebUtility]::HtmlDecode([regex]::Replace($_.Groups['text'].Value,'<[^>]+>',' ')).Trim()})
+  if($headings.Count -ne 1 -or $headings[0] -match '(?i)\bHotpatch\b'){throw 'Microsoft Support KB title missing, ambiguous or hotpatch'}
+  $ids=@([regex]::Matches($headings[0],'(?i)\bKB\d{6,8}\b')|ForEach-Object{$_.Value.ToUpperInvariant()}|Select-Object -Unique)
+  $builds=@([regex]::Matches($headings[0],'(?i)\bOS Build\s+(20348\.\d+)\b')|ForEach-Object{$_.Groups[1].Value}|Select-Object -Unique)
+  if($ids.Count -ne 1 -or $ids[0] -cne $ExpectedKb -or $builds.Count -ne 1){throw 'Microsoft Support KB title does not uniquely bind the target KB and Server build'}
+  [pscustomobject]@{kb=$ExpectedKb;build=$builds[0];source_url=$url;kb_identity_basis='SUPPORT_TITLE_AND_CATALOG';support_title_sha256=$Snapshot.Sha256}
 }
 function Get-WindowsCatalogTitleIdentity {
   param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Text)
@@ -1257,6 +1342,15 @@ function Get-WindowsSupportKbEvidence {
     $identifierOnlyRow=$false
     if($cells.Count -eq 1 -and $cells[0] -match '^\s*["'']?KB\d{6,8}["'']?\s*$'){$identifierOnlyRow=$true}
     if($identifierOnlyRow){continue}
+    # A KB can contain distinct 21H2 and 22H2 catalog packages. Skip only a
+    # positively identified different server product with matching title and cell.
+    $otherProducts=@($cells|Where-Object{$_ -match '(?i)^Microsoft Server operating system-(?<release>\d{2}H\d)$'})
+    if($otherProducts.Count -eq 1 -and $otherProducts[0] -match '(?i)^Microsoft Server operating system-(?<release>\d{2}H\d)$'){
+      $otherRelease=$Matches.release
+      if($otherRelease -ine '21H2' -and $rowText -notmatch '(?i)\b21H2\b' -and
+        $rowText -match ('(?i)\bMicrosoft server operating system,?\s+(?:version\s+)?'+[regex]::Escape($otherRelease)+'\b') -and
+        $rowText -match ('(?i)\b'+[regex]::Escape($ExpectedKb)+'\b')){continue}
+    }
     $rowIdentity=Get-WindowsCatalogTitleIdentity -Text $rowText
     $hasUpdateContext=($rowIdentity.Cumulative -or $rowIdentity.Security -or $rowText -match '(?i)\b(?:Quality|Preview|Out-of-band)\s+Update\b')
     $hasProductContext=($rowText -match '(?i)\bMicrosoft Server operating system-21H2\b|\bWindows Server 20\d{2}\b')
@@ -1283,7 +1377,7 @@ function Get-WindowsSupportKbEvidence {
     $architectureMatches=@($titleMatches[0].Identity.Architectures)
     if($architectureMatches.Count -ne 1){throw 'Microsoft Update Catalog title architecture is missing or ambiguous'}
     $architecture=[string]$architectureMatches[0]
-    $productMatch=($products -ceq 'Microsoft Server operating system-21H2')
+    $productMatch=($products -ieq 'Microsoft Server operating system-21H2')
     $catalogCumulative=[bool]$titleMatches[0].Identity.Cumulative
     $updateId=Get-WindowsCatalogUpdateIdentity -RowHtml ([string]$tr.Value) -ExpectedUpdateId $ExpectedUpdateId -Required:$RequireCatalogUpdateId
     if(-not $productMatch){throw 'Microsoft Update Catalog matching KB has unexpected product'}
@@ -1298,7 +1392,7 @@ function Get-WindowsSupportKbEvidence {
   $includes=@($includes|Select-Object -Unique)
   $hashInput=[Text.UTF8Encoding]::new($false).GetBytes(($SupportSha256+'|'+$CatalogSha256+'|'+$ReleaseHistorySha256))
   $combined=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($hashInput)).ToLowerInvariant()
-  return [pscustomobject]@{kb=$ExpectedKb;product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=[string]$ReleaseRow.build;cumulative=if($cumulative -and $catalogCumulative){'YES'}else{'UNKNOWN'};includes_kbs=$includes;source_sha256=$combined;source_url=$ReleaseRow.source_url;support_sha256=$SupportSha256;catalog_sha256=$CatalogSha256;release_history_sha256=$ReleaseHistorySha256;catalog_title=$catalogEvidence.text;catalog_product=$catalogEvidence.product;catalog_architecture=$catalogEvidence.architecture;catalog_security_classification=$catalogEvidence.security_classification;catalog_update_id=$catalogEvidence.update_id;result=if($cumulative -and $catalogCumulative){'PASS'}else{'UNKNOWN'}}
+  return [pscustomobject]@{kb=$ExpectedKb;kb_identity_basis=if($ReleaseRow.PSObject.Properties['kb_identity_basis']){[string]$ReleaseRow.kb_identity_basis}else{'RELEASE_HISTORY_SUPPORT_CATALOG'};product='Windows Server 2022';architecture='x64';servicing_branch='LTSC';build=[string]$ReleaseRow.build;cumulative=if($cumulative -and $catalogCumulative){'YES'}else{'UNKNOWN'};includes_kbs=$includes;source_sha256=$combined;source_url=$ReleaseRow.source_url;support_sha256=$SupportSha256;catalog_sha256=$CatalogSha256;release_history_sha256=$ReleaseHistorySha256;catalog_title=$catalogEvidence.text;catalog_product=$catalogEvidence.product;catalog_architecture=$catalogEvidence.architecture;catalog_security_classification=$catalogEvidence.security_classification;catalog_update_id=$catalogEvidence.update_id;cumulative_policy=if($ReleaseRow.PSObject.Properties['cumulative_policy']){$ReleaseRow.cumulative_policy}else{$null};result=if($cumulative -and $catalogCumulative){'PASS'}else{'UNKNOWN'}}
 }
 
 function Get-DotNetCveReleaseNoteEvidence {
