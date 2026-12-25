@@ -11,7 +11,7 @@ function Read-DecisionJson([string]$Name){
   try{Get-Content -LiteralPath $p -Raw|ConvertFrom-Json -AsHashtable -Depth 100}catch{$issues.Add('INVALID_JSON:'+ $Name);return $null}
 }
 function Field($Object,[string]$Name,$Default='NOT_PRODUCED'){
-  if($Object -is [Collections.IDictionary] -and $Object.Contains($Name)){return ,$Object[$Name]}
+  if($Object -is [Collections.IDictionary] -and $Object.Contains($Name)){return $Object[$Name]}
   return $Default
 }
 $phase=Read-DecisionJson 'phase-a-corrective-25-result.json'
@@ -29,11 +29,19 @@ if(-not $ready -and $issues.Count -eq 0){$issues.Add('PHASE_A_NOT_READY')}
 $blockers=@(Field $phase 'blockers' @())
 $msrc=Field $admission 'msrc' @{}
 $runtime=Field $msrc 'runtime_advisory_coverage' @{}
+$documentFailures=@(Field $msrc 'cvrf_failures' @())
+$assessmentBlockers=@(foreach($document in @(Field $msrc 'document_assessments' @())){
+  foreach($component in @('windows','sdk')){
+    foreach($reason in @(Field $document ($component+'_blockers') @())){
+      [ordered]@{document_id=(Field $document 'document_id');component=$component;reason=[string]$reason}
+    }
+  }
+})
 $decision=[ordered]@{
   schema='sa01-phase-a-decision-v1';run_id=$env:GITHUB_RUN_ID;commit_sha=$env:GITHUB_SHA
   phase_a_ready=$ready;phase_a_result=(Field $phase 'phase_a_result');readiness_gates=$gateRows
   dependency=[ordered]@{api_total=(Field $phase 'api_set_contracts_total');api_resolved=(Field $phase 'api_set_contracts_resolved');api_unknown=(Field $phase 'api_set_contracts_unknown');required_unresolved=(Field $phase 'required_imports_unresolved');delay_unresolved=(Field $phase 'delay_imports_unresolved');unbound_edges=(Field $closure 'unbound_edge_count');untrusted_edges=(Field $closure 'untrusted_edge_count');result=(Field $phase 'dependency_closure_result');unresolved_api=@(Field $closure 'unresolved_api_set_contracts' @());unresolved_delay=@(Field $closure 'unresolved_delay_imports' @());unbound_records=@(Field $closure 'unbound_edges' @());untrusted_records=@(Field $closure 'untrusted_edges' @())}
-  advisory=[ordered]@{windows=(Field $phase 'windows_advisory_result');sdk=(Field $phase 'sdk_advisory_result');runtime=(Field $phase 'runtime_advisory_result');freshness=(Field $phase 'msrc_snapshot_freshness');revision_binding=(Field $phase 'msrc_revision_binding');windows_coverage=(Field $msrc 'windows_advisory_coverage');sdk_mapping=(Field $msrc 'sdk_product_mapping');runtime_coverage=$runtime}
+  advisory=[ordered]@{windows=(Field $phase 'windows_advisory_result');sdk=(Field $phase 'sdk_advisory_result');runtime=(Field $phase 'runtime_advisory_result');freshness=(Field $phase 'msrc_snapshot_freshness');revision_binding=(Field $phase 'msrc_revision_binding');windows_coverage=(Field $msrc 'windows_advisory_coverage');sdk_mapping=(Field $msrc 'sdk_product_mapping');runtime_coverage=$runtime;document_failures=$documentFailures;assessment_blockers=$assessmentBlockers;required_documents=(Field $msrc 'required_cvrf_count');bound_documents=(Field $msrc 'bound_cvrf_count');failed_documents=(Field $msrc 'failed_cvrf_count');metadata_stability=(Field $msrc 'metadata_stable_before_after')}
   blockers=@($blockers)+@($issues.ToArray());phase_b='NOT_RUN';phase_c='NOT_RUN';r7_b04='PASS_WITH_LIMITATIONS';production_authorization='NOT_GRANTED'
 }
 $utf=[Text.UTF8Encoding]::new($false)

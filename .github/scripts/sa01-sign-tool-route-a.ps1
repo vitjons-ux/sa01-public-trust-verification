@@ -222,6 +222,9 @@ function Get-Sa01SignatureSummary {
   $Observed.bytes -eq $Expected.bytes -and [string]$Observed.sha256 -ceq [string]$Expected.sha256 -and [string]$Observed.architecture -ceq [string]$Expected.architecture -and [string]$Observed.product_version -ceq [string]$Expected.product_version
 }
 
+function Test-Sa01ApiSetHostLeaf([string]$Name) {
+  return ($Name -cmatch '^(?i:[a-z0-9][a-z0-9._-]*\.(?:dll|drv))$' -and -not $Name.Contains('..'))
+}
 function ConvertTo-Sa01ApiSetContractName {
   [CmdletBinding()]
   param([Parameter(Mandatory=$true)][string]$Name)

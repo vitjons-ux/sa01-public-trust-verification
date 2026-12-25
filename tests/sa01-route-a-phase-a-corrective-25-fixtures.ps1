@@ -43,3 +43,48 @@ $api2=@{name='api-ms-win-test-l1-1-0.dll';resolution='WINDOWS_API_SET_CONTRACT';
 $graph=Test-Sa01DependencyGraph -Modules @($mod,$api,$api2) -Edges @(@{from='ROOT';to='kernel.dll';kind='ROOT'})
 Check (-not $graph.Complete -and $graph.DuplicateKeys.Count -eq 1) 'duplicate api alias blocked'
 Write-Output ('CORRECTIVE_25_TESTS_PASS='+$script:passed)
+
+# Exercise the producer/consumer schema boundary without network or verifier execution.
+function Get-Sa01MsrcMultiRevisionPlan {
+  [pscustomobject]@{required_records=@([pscustomobject]@{ID='2026-Dec'});removed_requires_resolution=$false}
+}
+function Get-RouteAMsrcCvrfSet {
+  [pscustomobject]@{Result='PASS';Count=1;FailureCount=0;Failures=@();TotalBytes=1;Documents=@([pscustomobject]@{
+    id='2026-Dec';document=$script:fixtureDocument;xml_schema_result='PASS'
+    revision_binding=$script:fixtureBinding;source_sha256=$hash;age_minutes=0;current_release_date='2026-12-01T00:00:00Z'
+    initial_release_date='2026-12-01T00:00:00Z';source_url='https://api.msrc.microsoft.com/fixture'
+    retrieved_utc='2026-12-01T00:00:00Z';http_status=200;response_date_utc='2026-12-01T00:00:00Z';source_bytes=1
+  })}
+}
+function Read-Sa01BoundMsrcDocument([object]$Item){return $Item.document}
+function Get-Sa01RuntimeModuleAssessment {param($Modules,$WindowsCoverage,$SdkCoverage,$WindowsBuild,$InstalledKb);[pscustomobject]@{result='PASS';unknown_module_count=0;unknown_modules=@();module_assessments=@();mapped_module_count=@($Modules).Count}}
+function Get-RouteAMsrcMetadata { [pscustomobject]@{Records=@();Pages=@();Pagination=@{};MetadataHash=$hash} }
+function Test-Sa01MsrcMultiRevisionStability { [pscustomobject]@{Result='PASS';Rationale='fixture'} }
+function Get-Sa01WindowsAdvisoryEvidence {
+  [pscustomobject]@{result='PASS';fixed=1;not_applicable=0;affected=0;unknown=0;coverage_rows=1;blockers=@()
+    assessment=@([pscustomobject]@{component_id='Windows Server 2022';version='20348.6019';advisory_id='CVE-2026-12345';status='FIXED';source_sha256=$hash})}
+}
+[xml]$script:fixtureDocument='<cvrfdoc><ProductTree><FullProductName ProductID="1">Windows Server 2022</FullProductName></ProductTree></cvrfdoc>'
+$script:fixtureBinding='PASS'
+$multi=Invoke-Sa01MsrcMultiRevisionAssessment -BaselineRecords @() -BeforeRecords @() -CurrentMonth '2026-Dec' -EvidenceDirectory $env:TEMP -Build '20348.6019' -InstalledKb 'KB5143584' -OfficialSdkSeriesReference $false -PackageFiles @() -RuntimeModules @(@{name='kernel.dll';resolution='WINDOWS_SYSTEM32'}) -WindowsReleaseRows @() -WindowsReleaseHistorySha256 $hash -DependencyClosure @{Complete=$true;Unknown=@()}
+Check ($multi.result -ceq 'PASS' -and $multi.coverage.windows.result -ceq 'PASS' -and $multi.coverage.sdk.result -ceq 'PASS') 'producer schema and bound product tree accepted'
+$script:fixtureBinding='UNKNOWN'
+$multi=Invoke-Sa01MsrcMultiRevisionAssessment -BaselineRecords @() -BeforeRecords @() -CurrentMonth '2026-Dec' -EvidenceDirectory $env:TEMP -Build '20348.6019' -InstalledKb 'KB5143584' -OfficialSdkSeriesReference $false -PackageFiles @() -RuntimeModules @(@{name='kernel.dll';resolution='WINDOWS_SYSTEM32'}) -WindowsReleaseRows @() -WindowsReleaseHistorySha256 $hash -DependencyClosure @{Complete=$true;Unknown=@()}
+Check ($multi.result -ceq 'BLOCKED' -and $multi.coverage.windows.unknown -eq 1 -and $multi.coverage.sdk.unknown -eq 1) 'unbound revision remains blocked'
+Write-Output ('CORRECTIVE_25_LOCAL_TESTS_PASS='+$script:passed)
+
+[xml]$dateDoc='<cvrfdoc><DocumentTracking><Identification><ID>2016-Apr</ID></Identification><InitialReleaseDate>2016-04-12T07:00:00Z</InitialReleaseDate><CurrentReleaseDate>2026-12-06T01:07:49</CurrentReleaseDate></DocumentTracking></cvrfdoc>'
+$dateMeta=[pscustomobject]@{ID='2016-Apr';InitialReleaseDate='2016-04-12T07:00:00Z';CurrentReleaseDate='2026-12-06T01:07:49Z'}
+Check ((Get-MsrcCvrfMetadataAssessment $dateDoc $dateMeta).Result -ceq 'PASS') 'legacy mixed XML UTC notation'
+$dateMeta.InitialReleaseDate='2016-04-12T07:00:01Z'
+Reject {Get-MsrcCvrfMetadataAssessment $dateDoc $dateMeta} 'different UTC instant'
+$dateMeta.InitialReleaseDate='2016-04-12T07:00:00+00:00'
+Reject {Get-MsrcCvrfMetadataAssessment $dateDoc $dateMeta} 'metadata must retain UTC Z'
+$dateMeta.InitialReleaseDate='2016-02-31T07:00:00Z'
+Reject {Get-MsrcCvrfMetadataAssessment $dateDoc $dateMeta} 'invalid calendar date'
+Write-Output ('CORRECTIVE_25_LOCAL_TESTS_FINAL_PASS='+$script:passed)
+
+Check (Test-Sa01ApiSetHostLeaf 'winspool.drv') 'loader driver basename accepted for subsequent identity checks'
+Check (Test-Sa01ApiSetHostLeaf 'kernelbase.dll') 'loader DLL basename accepted'
+foreach($invalid in @('..\winspool.drv','C:\Windows\System32\winspool.drv','evil..drv','x.exe','winspool.drv/other')){Check (-not (Test-Sa01ApiSetHostLeaf $invalid)) 'unsafe or unsupported host name rejected'}
+Write-Output ('CORRECTIVE_25_LOCAL_TESTS_TOTAL_PASS='+$script:passed)

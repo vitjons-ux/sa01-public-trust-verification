@@ -170,9 +170,17 @@ function Get-MsrcCvrfMetadataAssessment {
   $ids=@($Document.SelectNodes("//*[local-name()='DocumentTracking']/*[local-name()='Identification']/*[local-name()='ID']"));$initial=@($Document.SelectNodes("//*[local-name()='InitialReleaseDate']"));$current=@($Document.SelectNodes("//*[local-name()='CurrentReleaseDate']"))
   if($ids.Count -ne 1 -or [string]$ids[0].InnerText -cne [string]$Update.ID){throw 'MSRC CVRF document ID does not match current metadata'}
   if($initial.Count -ne 1 -or $current.Count -ne 1){throw 'MSRC CVRF initial/current release date fields are missing or ambiguous'}
-  $initialText=([string]$initial[0].InnerText).Trim();$currentText=([string]$current[0].InnerText).Trim();$expectedInitial=([string]$Update.InitialReleaseDate).TrimEnd('Z');$expectedCurrent=([string]$Update.CurrentReleaseDate).TrimEnd('Z')
-  if($initialText -cne $expectedInitial -or $currentText -cne $expectedCurrent){throw 'MSRC CVRF release dates do not match the API metadata UTC instants'}
-  return [pscustomobject]@{Result='PASS';Id=[string]$ids[0].InnerText;InitialReleaseDate=$initialText;CurrentReleaseDate=$currentText;DateBinding='exact API UTC values match CVRF timestamp text'}
+  $initialText=([string]$initial[0].InnerText).Trim();$currentText=([string]$current[0].InnerText).Trim()
+  $expectedInitial=([string]$Update.InitialReleaseDate).Trim();$expectedCurrent=([string]$Update.CurrentReleaseDate).Trim()
+  $xmlUtcPattern='^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z?$'
+  $metadataUtcPattern='^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$'
+  if($initialText -cnotmatch $xmlUtcPattern -or $currentText -cnotmatch $xmlUtcPattern -or $expectedInitial -cnotmatch $metadataUtcPattern -or $expectedCurrent -cnotmatch $metadataUtcPattern){throw 'MSRC CVRF release date format is not an accepted UTC representation'}
+  $styles=[Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+  $culture=[Globalization.CultureInfo]::InvariantCulture
+  $actualInitial=[DateTimeOffset]::MinValue;$actualCurrent=[DateTimeOffset]::MinValue;$expectedInitialUtc=[DateTimeOffset]::MinValue;$expectedCurrentUtc=[DateTimeOffset]::MinValue
+  if(-not [DateTimeOffset]::TryParse($initialText,$culture,$styles,[ref]$actualInitial) -or -not [DateTimeOffset]::TryParse($currentText,$culture,$styles,[ref]$actualCurrent) -or -not [DateTimeOffset]::TryParse($expectedInitial,$culture,$styles,[ref]$expectedInitialUtc) -or -not [DateTimeOffset]::TryParse($expectedCurrent,$culture,$styles,[ref]$expectedCurrentUtc)){throw 'MSRC CVRF release date is invalid'}
+  if($actualInitial -ne $expectedInitialUtc -or $actualCurrent -ne $expectedCurrentUtc -or $actualCurrent -lt $actualInitial){throw 'MSRC CVRF release dates do not match the API metadata UTC instants'}
+  return [pscustomobject]@{Result='PASS';Id=[string]$ids[0].InnerText;InitialReleaseDate=$initialText;CurrentReleaseDate=$currentText;DateBinding='exact API and CVRF UTC instants match'}
 }
 
 function Get-MsrcNextLink {
