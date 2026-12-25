@@ -1,0 +1,158 @@
+name: FAST-SA01 Route A Phase A corrective 28
+on:
+  push:
+    branches:
+      - sa01/route-a-phase-a-corrective-28
+    paths:
+      - .github/workflows/sa01-route-a-phase-a-corrective-28.yml
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: sa01-route-a-phase-a-corrective-28-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  phase-a:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - name: Checkout validation source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Run regression tests
+        id: tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($test in @('tests/sa01-sign-tool-route-a-fixtures.ps1','tests/sa01-route-a-phase-a-corrective-25-smoke.ps1','tests/sa01-route-a-phase-a-corrective-25-fixtures.ps1','tests/sa01-route-a-phase-a-corrective-26-fixtures.ps1','tests/sa01-route-a-phase-a-corrective-27-fixtures.ps1','tests/sa01-route-a-phase-a-corrective-28-fixtures.ps1')){
+            & pwsh -NoLogo -NoProfile -File $test
+            if($LASTEXITCODE -ne 0){throw ('Regression failed '+$test)}
+          }
+      - name: Recover pinned R27 full evidence
+        id: r27full
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51764269404
+          artifact-ids: 17840157558
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-r28-input\r27full
+      - name: Recover pinned R27 decision evidence
+        id: r27compact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 51764269404
+          artifact-ids: 17840925080
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-r28-input\r27compact
+      - name: Verify and replay pinned R27 advisory evidence
+        id: replay
+        shell: pwsh
+        env:
+          FULL_PATH: ${{ steps.r27full.outputs.download-path }}
+          COMPACT_PATH: ${{ steps.r27compact.outputs.download-path }}
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./.github/scripts/sa01-r7-b04-validation-functions.ps1
+          $full=Resolve-ExpectedArtifactZip -Directory $env:FULL_PATH -ExpectedSha256 'e6ec4a38bbe65ebb3d226835edbd11bc38e4fdf0a47e75e8bdd344626367454f'
+          $compact=Resolve-ExpectedArtifactZip -Directory $env:COMPACT_PATH -ExpectedSha256 '4c0c4db920a5b00c6ad08adaef4e20b06fe95f7ecd53ba8b553c17e9f2bb384e'
+          & ./.github/scripts/sa01-route-a-phase-a-corrective-28-r27-replay.ps1 -FullArchive $full.FullName -CompactArchive $compact.FullName -WorkDirectory (Join-Path $env:RUNNER_TEMP 'sa01-r28-replay-work') -OutputPath (Join-Path $env:RUNNER_TEMP 'sa01-r28-r27-replay.json')
+      - name: Recover pinned R7-B.03 evidence
+        id: r7b03
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50340829155
+          artifact-ids: 17246242048
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\r7b03
+      - name: Recover accepted Run 24 baseline
+        id: run24baseline
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: vitjons-ux/sa01-public-trust-verification
+          run-id: 50841367635
+          artifact-ids: 17455208832
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}\sa01-sign-tool-route-a\input\run24-baseline
+      - name: Execute Phase A only
+        id: phasea
+        continue-on-error: true
+        shell: pwsh
+        env:
+          R7B03_PATH: ${{ steps.r7b03.outputs.download-path }}
+          R7B03_OUTCOME: ${{ steps.r7b03.outcome }}
+          RUN24_PATH: ${{ steps.run24baseline.outputs.download-path }}
+          RUN24_OUTCOME: ${{ steps.run24baseline.outcome }}
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-r28-full
+          PREFLIGHT_DIR: ${{ runner.temp }}\sa01-r28-preflight
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Path $env:PREFLIGHT_DIR|Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'sa01-r28-r27-replay.json') -Destination $env:PREFLIGHT_DIR
+          & pwsh -NoLogo -NoProfile -File ./.github/scripts/sa01-route-a-phase-a-corrective-28.ps1 -R7B03DownloadPath $env:R7B03_PATH -R7B03DownloadOutcome $env:R7B03_OUTCOME -Run24BaselineDownloadPath $env:RUN24_PATH -Run24BaselineDownloadOutcome $env:RUN24_OUTCOME -EvidenceRoot $env:EXPORT_ROOT -PreflightDirectory $env:PREFLIGHT_DIR
+          if($LASTEXITCODE -ne 0){throw ('Phase A exit '+$LASTEXITCODE)}
+      - name: Save compact decision evidence
+        id: decision
+        if: always()
+        shell: pwsh
+        env:
+          EXPORT_ROOT: ${{ runner.temp }}\sa01-r28-full
+          DECISION_ROOT: ${{ runner.temp }}\sa01-r28-decision
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./.github/scripts/sa01-route-a-phase-a-corrective-28-decision.ps1 -EvidenceRoot $env:EXPORT_ROOT -DecisionRoot $env:DECISION_ROOT
+      - name: Upload compact decision evidence
+        id: decisionupload
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-route-a-phase-a-decision-28-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-r28-decision
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 90
+      - name: Upload full Phase A evidence
+        id: fullupload
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: sa01-route-a-phase-a-full-28-${{ github.run_id }}
+          path: ${{ runner.temp }}\sa01-r28-full
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 90
+      - name: Verify artifact metadata and enforce Phase A gates
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECISION_ID: ${{ steps.decisionupload.outputs.artifact-id }}
+          DECISION_DIGEST: ${{ steps.decisionupload.outputs.artifact-digest }}
+          FULL_ID: ${{ steps.fullupload.outputs.artifact-id }}
+          FULL_DIGEST: ${{ steps.fullupload.outputs.artifact-digest }}
+          PHASE_READY: ${{ steps.phasea.outputs.phase_a_ready }}
+          DECISION_READY: ${{ steps.decision.outputs.ready }}
+          PHASE_OUTCOME: ${{ steps.phasea.outcome }}
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./.github/scripts/sa01-sign-tool-route-a.ps1
+          foreach($entry in @(@($env:DECISION_ID,$env:DECISION_DIGEST),@($env:FULL_ID,$env:FULL_DIGEST))){
+            if($entry[0] -notmatch '^[0-9]+$'){throw 'Evidence artifact missing'}
+            $headers=@{Authorization=('Bearer '+$env:GH_TOKEN);Accept='application/vnd.github+json';'User-Agent'='sa01-phase-a'}
+            $meta=Invoke-RestMethod -Uri ('https://api.github.com/repos/'+$env:GITHUB_REPOSITORY+'/actions/artifacts/'+$entry[0]) -Headers $headers
+            if([string]$meta.id -cne [string]$entry[0] -or [bool]$meta.expired -or [string]$meta.workflow_run.id -cne $env:GITHUB_RUN_ID){throw 'Artifact identity mismatch'}
+            $null=Confirm-Sa01ArtifactDigest $entry[1] ([string]$meta.digest)
+          }
+          if($env:PHASE_OUTCOME -cne 'success' -or $env:PHASE_READY -cne 'true' -or $env:DECISION_READY -cne 'true'){throw 'Phase A remains blocked; see decision evidence'}

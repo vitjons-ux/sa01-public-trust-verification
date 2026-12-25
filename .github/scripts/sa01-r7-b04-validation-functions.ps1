@@ -1160,7 +1160,7 @@ function Get-Sa01CvrfRemediationKbIds {
     if(-not [uri]::TryCreate($urlText,[UriKind]::Absolute,[ref]$u) -or $u.Scheme -cne 'https' -or $u.UserInfo -or $u.Fragment){return @()}
     $support=($u.Host -ceq 'support.microsoft.com' -and $u.AbsolutePath -ceq ('/help/'+$descriptionText) -and -not $u.Query)
     $catalog=($u.Host -cin @('catalog.update.microsoft.com','www.catalog.update.microsoft.com') -and
-      $u.AbsolutePath -ieq '/v7/site/Search.aspx' -and $u.Query -ieq ('?q=KB'+$descriptionText))
+      $u.AbsolutePath -iin @('/v7/site/Search.aspx','/Search.aspx') -and $u.Query -ieq ('?q=KB'+$descriptionText))
     if($support -or $catalog){return @('KB'+$descriptionText)}
     return @()
   }
