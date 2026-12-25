@@ -1,0 +1,31 @@
+name: SA01 R29 R2 targeted read-only inventory
+on:
+  push:
+    branches:
+      - sa01/route-a-r29-r2-targeted-evidence
+    paths:
+      - .github/workflows/sa01-r29-r2-targeted-inventory.yml
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read-only targeted inventory
+        shell: pwsh
+        run: |
+          ./.github/scripts/sa01-r29-r2-targeted-inventory.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'sa01-r29-r2')
+      - name: Upload sanitized inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: sa01-r29-r2-decision-evidence
+          path: |
+            ${{ runner.temp }}/sa01-r29-r2/inventory.json
+            ${{ runner.temp }}/sa01-r29-r2/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
